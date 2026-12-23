@@ -2,18 +2,18 @@ import {audioCapture, type AudioSource, fetch, performance, speechRecognition, S
 import {AutoAligner} from '../core/align.ts'
 import {PlaybackClock, type ClockSnapshot} from '../core/clock.ts'
 import {CueCursor} from '../core/cursor.ts'
-import {FineAligner} from '../core/fineAlign.ts'
+import {FineAligner, type Settled} from '../core/fineAlign.ts'
 import {linesBefore, linesFrom, searchLines, type LineChoice} from '../core/findLine.ts'
 import {errorDetail, ListenSession, type ListenStatus, type Recognizer} from '../core/listenSession.ts'
 import {filmQueries} from '../core/filmQuery.ts'
 import {requestDeadline} from '../core/requestDeadline.ts'
-import {mergeBilingual, toTrack} from '../core/subtitle.ts'
+import {cinemaSpeed, cutAt25, mergeBilingual, toTrack} from '../core/subtitle.ts'
 import {autoPick, fetchPair, type LibraryMatch} from '../core/subtitleCat.ts'
 import {properNames} from '../core/names.ts'
 import {RealtimeRecognizer, type RealtimeSocket} from '../core/realtimeAsr.ts'
 import {isMachineChinese, testTranslate, translateCues} from '../core/translate.ts'
 import {AppError, type Cue, type FetchLike, type Heard, type Track, type TranslatorConfig} from '../core/types.ts'
-import {blockTop, CANVAS, ENGLISH_SIZE, formatTime, LINE_RATIO, paginate, parseTime, usableLines} from './caption.ts'
+import {blockTop, CANVAS, ENGLISH_SIZE, formatTime, LINE_RATIO, paginate, usableLines} from './caption.ts'
 import {importFromPhone, listEntries, loadTrack, removeTrack, saveTrack, type Entry} from './library.ts'
 import {DEFAULTS, loadSettings, PROVIDERS, saveSettings, type Provider, type Settings} from './settings.ts'
 
@@ -21,28 +21,49 @@ export type PageName = 'home' | 'play' | 'display' | 'service' | 'check' | 'find
 type Timer = ReturnType<typeof setTimeout>
 /** 测试密钥和麦克风的一条结论 */
 export interface Result {text: string; ok: boolean}
-type Resume = {id: string; saved: number; clock: {[K in keyof ClockSnapshot]: ClockSnapshot[K]}}
+type Resume = {id: string; saved: number; locked?: boolean; sure?: boolean; shiftMs?: number; clock: {[K in keyof ClockSnapshot]: ClockSnapshot[K]}}
 
-const TICK_MS = 50
+/** 到点才换字幕，另外至少每秒看一眼，免得哪次定时没来 */
+const TICK_MS = 1000
+/** 手机休眠时单调时钟可能停走，墙上时钟会一下多出这么多。比这少的是两个钟快慢不同，不管 */
+const SLEPT_MS = 50
 /** 听台词最多听这么久，没对上就先停 */
 const LISTEN_LIMIT_MS = 3 * 60_000
-/** 波形精校多久算一次 */
-const FINE_EVERY_MS = 10_000
-/** 精校这么久没有把握，就重新听台词核对，例如字幕和影片剪辑不同 */
-const FINE_LOST_MS = 4 * 60_000
-const FINE_CONFIDENCE = 0.03
-/** 波形看的是最近几分钟，剪断造成的突变它反应慢，要定期听台词核对 */
-const CHECK_MS = 8 * 60_000
-const CHECK_JUMPY_MS = 90_000
-/** 核对用时上限，听不出来就先回去精校 */
-const CHECK_LIMIT_MS = 60_000
-const RADIUS_MS = 1500
-/** 已经对准后，超过这个幅度的移动要持续印证一段时间才采纳 */
-const SHIFT_MS = 350
-const SHIFT_HOLD_MS = 60_000
-const SHIFT_SURE = 0.08
-/** 刚靠台词定位时误差还大，第一次精校放宽些 */
-const FIRST_RADIUS_MS = 3000
+/** 只靠波形找位置时，多久看一次 */
+const LEVEL_EVERY_MS = 250
+const FINE_EVERY_MS = 5000
+/** 台词认出的位置有几百毫秒误差，再听一会儿把它收小。多久算一次，最多听多久 */
+const SETTLE_EVERY_MS = 10_000
+const SETTLE_LIMIT_MS = 5 * 60_000
+/** 听到的声音少于这么久，偶尔会很有把握地认错 */
+const SETTLE_SOUND_S = 90
+/** 连着两次都有这么大把握，而且差不到这么多，才算校准好 */
+const SETTLE_SURE = 0.9
+const SETTLE_AGREE_MS = 120
+/** 台词认出的位置差了多少。影片每秒都在走，记差值就和算的时刻无关 */
+type Miss = Settled & {miss: number}
+/** 听到最后也没有十足把握：过半就用它，不到一半就留着台词认出的位置 */
+const SETTLE_HALF_SURE = 0.5
+/** 重新校准时，台词认出的位置和现在差不到这么多，就等波形来定 */
+const EAR_SURE_MS = 700
+/** 字幕本来就在走，校准又没有把握，差出这么多才挪 */
+const UNSURE_MS = 300
+/** 从开始听到认出位置超过这么久，前面的声音就不要了 */
+const FIRST_SOUND_MS = 60_000
+/** 重新校准只靠波形时最多找这么久，找不到就照原来的走 */
+const KEEP_LIMIT_MS = 5 * 60_000
+/** 校准完要挪的那一下，等没有字幕的空当再挪。一直没有空当就不等了 */
+const GAP_WAIT_MS = 10_000
+/** 差得这么少看不出来，不动 */
+const SAME_MS = 40
+/** 看不出字幕按几帧做、或猜错了时，靠两次校准认。24 和 23.976 帧差千分之一 */
+const SPEEDS = [1, 1.001, 1 / 1.001]
+/** 两次校准之间的偏差，只和一种速度差在这以内，才改成那种速度 */
+const SPEED_FIT_MS = 500
+/** 欧洲 25 帧的光盘和影院差百分之四，一分钟就偏 2.4 秒。认错的代价太大，所以只有字幕本身按 25 帧做的才试 */
+const PAL = 24 / 25
+/** 要比别的速度都好出这么多才换 */
+const FAR_MARGIN = 6
 /** 整段式识别每段录多久。太短没几个词，太长等得久 */
 const CLIP_MS = 8000
 /** 两句话认出的位置差这么多以内算同一处 */
@@ -71,11 +92,6 @@ const SEEK_HINT_CONFIDENCE = 0.04
 /** 离用户给的时间越远越要有把握 */
 const SEEK_FAR_CONFIDENCE = 0.09
 const SEEK_NEAR_FOR_S = 240
-/** 识别用不了时，靠最近这段声音发现剪断造成的突变 */
-const WATCH_WINDOW_MS = 150_000
-/** 已经对准时误跳比晚一点发现更糟，要求更高 */
-const WATCH_CONFIDENCE = 0.08
-const WATCH_APART_MS = 30_000
 /** 上一次收麦克风最多等这么久，宿主没回应也要往下走 */
 const MIC_WAIT_MS = 4000
 const MIC_SILENT_MS = 10_000
@@ -87,19 +103,32 @@ const TAP_LAG_MS = 300
 /** 听完一句到开始打字 */
 const TYPE_LAG_MS = 1500
 const CHOICES = 8
-const FIND_HINT = '听到其中一句开口，就点那一句'
+const FIND_HINT = '听到哪句开口，就点哪句'
 /** 翻译途中隔这么久存一次，应用被关掉也不白译 */
 const SAVE_EVERY_MS = 15_000
 const TRIM_MAX_MS = 3000
 const TEST_NET_MS = 20_000
 const TEST_MIC_MS = 15_000
 const STATUS_MS = 2500
-const NO_MIC = '没有麦克风权限，不能自动对轨。点「听到哪句，点哪句」也能对准'
+const NO_MIC = '没有麦克风权限'
+const BY_RHYTHM = '改听说话的节奏，约 2 到 5 分钟'
 const SAMPLE = '这是字幕的位置和大小'
 
 /** state() 会把字面量放宽成 string，这里保留具体取值 */
 const choice = <T extends string>(value: T) => state(value) as unknown as State<T>
-const now = () => performance.now()
+let slept = 0, wallGap = Date.now() - performance.now()
+const now = () => performance.now() + slept
+/** 补上休眠的时间，返回补了多少毫秒。墙上时钟往回拨是系统在校时，不跟；往前跳的分不出是校时还是休眠，都补，漏掉休眠会越走越慢 */
+function catchUp(): number {
+  const before = performance.now(), wall = Date.now(), after = performance.now()
+  // 两次读数中间被打断，这次不算
+  if (after - before > 5) return 0
+  const more = wall - after - wallGap
+  wallGap += more
+  if (more < SLEPT_MS) return 0
+  slept += more
+  return Math.round(more)
+}
 const pause = (ms: number) => new Promise<void>(resolve => { setTimeout(resolve, ms) })
 const netFetch: FetchLike = (url, init) => fetch(url, init as Parameters<typeof fetch>[1])
 
@@ -118,6 +147,10 @@ function within(work: Promise<void>, ms: number): Promise<void> {
   })
 }
 
+/** 每次出字早晚不一，取中间的 */
+const middle = (list: readonly number[]) => [...list].sort((a, b) => a - b)[list.length >> 1]!
+const aheadBy = (ms: number) => `${ms > 0 ? '提前' : '推后'} ${(Math.abs(ms) / 1000).toFixed(1)} 秒`
+
 const micKey = (s: AudioSource) => `${s.sourceId}/${s.channelId}`
 
 /** 字幕库会标明译自哪种语言。原文不是中文的，中文都是网站逐行机翻的 */
@@ -129,6 +162,38 @@ function missingZh(track: Track): boolean {
   return en.length > 0 && en.filter(c => !c.zh).length > en.length * 0.05
 }
 
+export type Tone = 'idle' | 'listen' | 'good' | 'warn'
+/** 一根柱子是全片的七十二分之一，高低是这段里说话的多少；played 之前的已经放过 */
+export interface Strip {key: string; bars: readonly number[]; played: number}
+const BARS = 72
+
+function dialogueBars(track: Track): number[] {
+  const each = track.durationMs / BARS, said = Array<number>(BARS).fill(0)
+  for (const {start, end} of track.cues) {
+    for (let i = Math.max(0, Math.floor(start / each)); i < BARS && i * each < end; i++) said[i]! += Math.min(end, (i + 1) * each) - Math.max(start, i * each)
+  }
+  const most = Math.max(1, ...said)
+  return said.map(ms => ms / most)
+}
+
+type OnFrame = (bytes: Uint8Array, rate: number, channels: number, offset: number) => void
+
+/** 麦克风给的原始数据换成单声道，并留意中间有没有丢 */
+function monoFrames(onPcm: (pcm: Int16Array, rate: number) => void, onGap: () => void): OnFrame {
+  let expected = 0, odd = 0
+  return (bytes, rate, channels, offset) => {
+    const all = new Int16Array(bytes.slice().buffer, 0, bytes.byteLength >> 1)
+    const length = Math.floor(all.length / channels)
+    // 无线传输丢了一段，后面的声音要重新计时。连续对不上说明宿主的编号不是这个含义，就不再看它
+    if (odd < 3 && expected > 0 && offset !== expected) { odd++; if (offset > expected) onGap() } else if (odd < 3) odd = 0
+    expected = offset + length
+    if (channels === 1) { onPcm(all, rate); return }
+    const mono = new Int16Array(length)
+    for (let i = 0; i < length; i++) mono[i] = all[i * channels]!
+    onPcm(mono, rate)
+  }
+}
+
 export class CinemaApp {
   settings: Settings = {...DEFAULTS}
 
@@ -138,29 +203,56 @@ export class CinemaApp {
     menuOpen: state(false), menuNote: state(''), menuTop: state(8), status: state(''),
   }
   readonly phone = {
-    page: choice<PageName>('home'), dark: state(false), darkAsk: state(false), busy: state(''), translating: state(''), error: state(''),
+    page: choice<PageName>('home'), dark: state(false), darkAsk: state(false), busy: state(''),
+    translating: state(''), translated: state(0), error: state(''),
     /** 报错旁边给「去填密钥」 */
     errorKey: state(false),
-    entries: state<Entry>([]), resume: state(''), title: state(''), mode: choice<'none' | 'track'>('none'),
-    playing: state(false), begun: state(false), position: state('0:00:00'), total: state(''), sync: state(''), heard: state(''),
-    nowZh: state(''), nextZh: state(''), needsZh: state(false), machine: state(false), partial: state(false), removable: state(false), hasEn: state(false), listening: state(false),
+    entries: state<Entry>([]), resume: state(''), resumeTime: state(''), resumeAt: state(0), title: state(''), mode: choice<'none' | 'track'>('none'),
+    playing: state(false), begun: state(false), position: state('0:00:00'), total: state(''), heard: state(''),
+    /** 状态行：一句短话，加一个说明好坏的图标 */
+    sync: state(''), tone: choice<Tone>('idle'),
+    /** 最近一次校准有十足把握。只有这时才显示绿勾 */
+    sure: state(false),
+    /** 麦克风现在的音量，和收尾录够了多少，都是 0 到 1 */
+    level: state(0), heardFor: state(0),
+    /** 雷鸟自带的识别不给音量，这时圈只表示还在听 */
+    metered: state(false),
+    /** 全片哪里有人说话，给进度条用；at 是放到哪里，0 到 1000 */
+    strip: state<Strip>([]), at: state(0),
+    needsZh: state(false), machine: state(false), partial: state(false), removable: state(false), hasEn: state(false), listening: state(false),
     find: state(''), choices: state<LineChoice>([]), findNote: state(''),
-    jump: state(''), trim: state(''), query: state(''), matches: state<LibraryMatch>([]), source: state(''),
+    /** 选台词时翻到全片的哪里，0 到 1000 */
+    browse: state(0), browseTime: state(''),
+    trim: state(''), query: state(''), matches: state<LibraryMatch>([]), source: state(''),
     fontSize: state(28), height: state(15), lines: state(2), showEnglish: state(false),
     apiKey: state(''), model: state(''), speechKey: state(''),
     provider: choice<Settings['provider']>('anthropic'), engine: choice<Settings['engine']>('host'), mic: choice<Settings['mic']>('phone'),
     results: state<Result>([]), micResults: state<Result>([]), steps: state(''), asrError: state(''), micError: state(''),
     /** 台词识别用不了，正在靠声音节奏慢慢找 */
     earDown: state(false), glassesOff: state(false),
+    /** 校准好了，时间线不会再自己动 */
+    locked: state(false), shift: state(''),
+    /** 这份字幕按 23.976 帧做，影院里要走快一点 */
+    paced: state(false), atHome: state(false),
+    /** 识别能不能用：填没填密钥，在首页就要看得出来 */
+    earReady: state(true),
   }
 
   private readonly clock = new PlaybackClock(now)
   private track: Track | null = null
+  private bars: readonly number[] = []
+  private testing = false
+  /** 现在用的是搜到的哪一份，和换下来的那些。误点了要能原样换回去 */
+  private used: LibraryMatch | null = null
+  private spare = new Map<string, Track>()
   private entry: Entry | null = null
   private cursor: CueCursor | null = null
   private aligner: AutoAligner | null = null
   private session: ListenSession<Timer> | null = null
   private ticker: ReturnType<typeof setInterval> | undefined
+  private due: Timer | undefined
+  private dueAt = 0
+  private latest = 0
   private limitTimer: Timer | undefined
   private menuTimer: Timer | undefined
   private previewTimer: Timer | undefined
@@ -172,13 +264,34 @@ export class CinemaApp {
   /** 上一次停录音的收尾。识别和录音共用麦克风，要等它结束才能开下一个 */
   private micIdle: Promise<void> = Promise.resolve()
   private fineTimer: ReturnType<typeof setInterval> | undefined
-  private checkTimer: Timer | undefined
-  /** 最近一次可信的对应关系：影片时间 = now + offset + (rate - 1) * (now - at) */
-  private anchor: {offset: number; at: number; rate: number; good: number} | null = null
+  /** 这次校准里已经认出影片放到哪里了 */
   private synced = false
-  private refined = false
-  /** 等待印证的大幅移动 */
-  private shift: {by: number; since: number} | null = null
+  /** 校准时字幕已经在走：没听准之前不动它 */
+  private keep = false
+  /** 现在的位置是用户定的或认准过的。只听到一句相近的不算 */
+  private trusted = false
+  /** 这次校准的声音从什么时候录起 */
+  private fineSince = 0
+  private loudAt = 0
+  private began = 0
+  /** 波形从什么时候开始收尾，以及上一次的结果 */
+  private settling: {since: number; asked: number; last: Miss | null; far: boolean} | null = null
+  /** 第一次对上后波形不支持，可能是预告片里的话碰巧像。字幕先走着，再听一轮：同一处又对上才算数 */
+  private doubt = false
+  /** 隔了一轮，台词又认出同一处 */
+  private twice = false
+  /** 位置只是凭声音节奏找到的，没听出台词 */
+  private byWave = false
+  /** 字幕按 25 帧做 */
+  private pal = false
+  /** 台词认出的位置，波形最后没有把握时用它 */
+  private heardAt: {offset: number; at: number} | null = null
+  /** 校准完等空当再挪的目标位置，按 now() 的差值记 */
+  private slide: {offset: number; at: number} | null = null
+  /** 前一次校准的结果，和这一次比就知道影片速度 */
+  private mark: {at: number; film: number; sure: boolean} | null = null
+  /** 这部影片里手动提前或推后了多少。重新校准就清掉 */
+  private shiftMs = 0
   private epoch = 0
   /** 语音识别在这台手机上用不了，只靠波形 */
   private earOut = false
@@ -207,16 +320,12 @@ export class CinemaApp {
   private steps: string[] = []
   /** 听到半句时先认出的位置 */
   private early: {id: string; offset: number; all: number[]; words: number} | null = null
-  /** 已经对准过、正在后台重新校准 */
-  private recheck = false
   /** 临时用不了的识别什么时候再试；0 表示要用户改了设置才行 */
   private earBackAt = 0
   private hunts = 0
   /** 刚开就断的次数 */
   private drops = 0
-  /** 用户亲手点的那一句，比第一次波形结果可信 */
-  private picked = false
-  /** 用户没有主动停掉自动对轨，回到前台时可以接着听 */
+  /** 正在校准，用户也没有停掉它。回到前台时可以接着听 */
   private wanted = false
   /** 用户没给麦克风权限，不要每次操作都再问 */
   private micDenied = false
@@ -233,13 +342,15 @@ export class CinemaApp {
     p.find.subscribe(text => this.searchTyped(text))
     let from = p.page.get()
     p.page.subscribe(page => {
-      if (from === 'service') this.keepFields()
+      if (from === 'service') { this.keepFields(); this.tryEar() }
       if (from === 'display') this.endPreview()
       from = page
       if (page === 'home') this.offerResume()
+      if (page === 'display') this.preview({})
     })
     p.mode.subscribe(() => this.paintStatus())
-    p.playing.subscribe(() => this.paintStatus())
+    p.playing.subscribe(() => { this.paintStatus(); if (this.previewing) this.limitPreview() })
+    p.hasEn.subscribe(() => this.paintStatus())
     p.listening.subscribe(() => this.paintStatus())
     await this.refresh()
     this.lastResume = (await storage.get('resume').catch(() => null)) as Resume | null
@@ -251,6 +362,7 @@ export class CinemaApp {
     try { this.phone.entries.set(await listEntries()) } catch (e) { this.fail('片单读取失败：' + reason(e)) }
   }
 
+  private say(tone: Tone, text: string): void { this.phone.tone.set(tone); this.phone.sync.set(text) }
   private fail(message: string, needsKey = false): void { this.phone.errorKey.set(needsKey); this.phone.error.set(message) }
   dismissError(): void { this.phone.error.set('') }
 
@@ -268,6 +380,7 @@ export class CinemaApp {
     return this.busy('正在打开字幕…', async () => {
       const track = await loadTrack(entry)
       this.leave()
+      if (!this.left(entry)) this.inCinema()
       this.use(track, entry)
       this.phone.page.set('play')
       this.restore(entry)
@@ -301,42 +414,74 @@ export class CinemaApp {
     this.entry = entry
     this.cursor = new CueCursor(track.cues)
     this.aligner = null
-    this.fine = null
-    this.anchor = null
-    this.synced = false
-    this.found = null
+    this.startOver()
+    this.mark = null
+    this.trusted = false
+    this.phone.locked.set(false)
+    catchUp()
     this.clock.pause()
     this.clock.seek(0)
     const p = this.phone
+    this.pal = cutAt25(track.cues)
+    this.pace()
+    p.hasEn.set(entry.hasEn)
     p.mode.set('track')
     p.title.set(track.title)
-    p.total.set('全长 ' + formatTime(track.durationMs))
-    p.hasEn.set(entry.hasEn)
+    p.total.set(formatTime(track.durationMs))
+    this.bars = dialogueBars(track)
+    p.sure.set(false)
     p.removable.set(!entry.builtIn)
     this.flags(track)
-    p.sync.set(entry.hasEn ? '等影片里有人说话，再点下面的按钮' : '这份字幕没有英文，不能自动对轨。填影片时间就能开始')
+    this.hint()
     this.showPosition()
     this.startTicker()
   }
 
+  /** 还没开始时，状态行说下一步该做什么 */
+  private hint(): void {
+    if (this.phone.needsZh.get()) this.say('warn', '还没有中文')
+    else if (this.phone.hasEn.get()) this.say('idle', '有人说话时，点「校准」')
+    else this.say('warn', '没有英文，不能自动校准')
+  }
+
   private flags(track: Track): void {
+    const waited = this.phone.needsZh.get()
     const partial = track.translated !== undefined, missing = missingZh(track)
     this.phone.partial.set(partial)
     this.phone.needsZh.set(missing && !partial)
     this.phone.machine.set(track.zhMachine === true && !missing && !partial)
+    if (waited && !this.phone.needsZh.get() && !this.phone.begun.get() && !this.phone.listening.get()) this.hint()
   }
 
   importFile(): Promise<void> {
     return this.busy('正在读取字幕…', async () => {
       let got: Awaited<ReturnType<typeof importFromPhone>>
-      try { got = await importFromPhone() } catch (e) {
-        if (codeOf(e) === 'RESOURCE_LIMIT') throw new AppError('TOO_BIG', '这个文件超过 128 KB，导入不了。可以把中文和英文拆成两个文件一起选，或者直接搜片名。')
-        throw e
-      }
+      try { got = await importFromPhone() } catch (e) { this.trace('import', codeOf(e)); throw e }
       if (!got) return
-      const {track, note} = got
-      if (await this.adopt(isMachineChinese(track.cues) ? {...track, zhMachine: true} : track) && note) this.fail(note)
+      const {track, note, warning} = got
+      let opened: boolean
+      try { opened = await this.adopt(isMachineChinese(track.cues) ? {...track, zhMachine: true} : track) } catch (e) {
+        throw codeOf(e) === 'RESOURCE_LIMIT' ? new AppError('FULL', '存不下这份字幕。删掉几部看过的影片再试。') : e
+      }
+      if (note) Toast.show(note)
+      if (opened && warning) this.fail(warning)
     })
+  }
+
+  /** 影院每秒放 24 帧，网上的字幕多按 23.976 帧做，一小时差 3.6 秒。在家放的片子和字幕一样快 */
+  private pace(): void {
+    const speed = this.track ? cinemaSpeed(this.track) : 1
+    this.phone.paced.set(speed !== 1)
+    this.clock.setRate(this.settings.atHome ? 1 : speed)
+  }
+
+  /** 「家里」只管这一场。今晚在电脑上试过，明天去影院不能还按家里的速度走 */
+  private inCinema(): void { if (this.settings.atHome) this.update({atHome: false}) }
+
+  setAtHome(atHome: boolean): void {
+    this.update({atHome})
+    this.pace()
+    this.persist(true)
   }
 
   /** 存下并打开。返回 false 表示用户已经去了别的页面，只存不打开 */
@@ -344,8 +489,9 @@ export class CinemaApp {
     await this.abandon(track.id)
     const entry = await saveTrack(track)
     await this.refresh()
-    if (this.phone.page.get() !== 'home') { Toast.show('字幕准备好了，在「我的影片」里'); return false }
+    if (this.phone.page.get() !== 'home') { Toast.show('字幕准备好了，在首页'); return false }
     this.leave()
+    this.inCinema()
     this.use(track, entry)
     this.phone.page.set('play')
     return true
@@ -372,6 +518,7 @@ export class CinemaApp {
         if (!await this.adopt(track)) return
         this.phone.source.set(found.note)
         this.phone.matches.set(found.alternatives.slice(0, 6))
+        this.used = found.match
         return
       }
       throw new AppError('NOT_FOUND', `没找到「${query}」的字幕。检查英文片名，或在后面加上映年份，例如 Inception 2010。`)
@@ -384,29 +531,33 @@ export class CinemaApp {
       const before = this.track, old = this.entry
       if (!before || !old) return
       const others = this.phone.matches.get().filter(m => m.page !== match.page)
-      const pair = await fetchPair(match, netFetch)
+      const kept = this.spare.get(match.page), pair = kept ? null : await fetchPair(match, netFetch)
       const id = old.builtIn || (this.track ?? before).ownZh ? `lib${Date.now()}` : old.id
-      const track = toTrack({
-        id, title: before.title, ...(before.year ? {year: before.year} : {}), zhMachine: machineMade(match, pair.zh.length), jumpy: true,
-      }, mergeBilingual(pair.zh, pair.en))
+      const track = kept ? {...kept, id} : toTrack({
+        id, title: before.title, ...(before.year ? {year: before.year} : {}), zhMachine: machineMade(match, pair!.zh.length), jumpy: true,
+      }, mergeBilingual(pair!.zh, pair!.en))
       // 等下载的时候用户已经离开这部片
       if (this.entry?.id !== old.id) return
       await this.abandon(id)
       const entry = await saveTrack(track)
       await this.refresh()
       if (this.entry?.id !== old.id) return
-      const at = this.clock.position(), running = this.clock.isRunning()
+      this.slideNow()
+      const at = this.clock.position(), running = this.clock.isRunning(), previous = this.used, spare = this.spare
+      // 自己译过的那份还在首页，不用再留
+      if (previous && id === old.id) spare.set(previous.page, before)
       this.leave()
       this.use(track, entry)
       this.phone.source.set('已换成：' + match.name)
-      this.phone.matches.set(others)
+      this.phone.matches.set(previous && id === old.id ? [previous, ...others] : others)
+      this.used = match
+      this.spare = spare
       if (at < 1000) return
       if (running) this.clock.start(at)
       else this.clock.seek(at)
       this.phone.playing.set(running)
-      this.anchorHere()
       this.showPosition()
-      if (running) this.verify()
+      if (running) this.fromHere()
     })
   }
 
@@ -457,11 +608,12 @@ export class CinemaApp {
       job.writing = writing.catch(() => undefined)
       return writing
     }
-    this.phone.translating.set(`《${track.title}》正在翻译，先通读全片`)
+    this.phone.translated.set(0)
+    this.phone.translating.set(`《${track.title}》先通读全片`)
     try {
       const all = await translateCues(track.cues, {title: track.title}, config, {
         fetch: netFetch, signal: job.stop.signal,
-        onProgress: (n, total) => this.phone.translating.set(`《${track.title}》正在翻译 ${n} / ${total}`),
+        onProgress: (n, total) => { this.phone.translating.set(`《${track.title}》正在翻译`); this.phone.translated.set(Math.round(n / total * 1000)) },
         onBatch: (cues, ids) => {
           latest = cues; done = new Set(ids); changed = true
           saving ??= setTimeout(() => { saving = undefined; void save(false).catch(() => undefined) }, SAVE_EVERY_MS)
@@ -490,46 +642,65 @@ export class CinemaApp {
 
   toggle(): void {
     if (this.clock.isRunning()) {
+      this.slideNow()
       this.clock.pause()
       this.wanted = false
       this.quiet()
-      this.phone.sync.set('已暂停')
+      // 停过以后，之前的声音和位置都对不上后面的了
+      this.fine = null
+      this.mark = null
+      this.say('idle', '已暂停')
     } else {
       if (this.track && this.clock.position() > this.track.durationMs) this.clock.seek(0)
       this.clock.resume()
-      // 影院里影片没有停，暂停多久就差多久，要从头找位置
-      this.synced = false
-      this.anchorHere()
-      this.verify()
+      this.showPosition()
+      // 影院里影片没有停，暂停多久就差多久，要重新找位置
+      this.fromHere()
     }
     this.phone.playing.set(this.clock.isRunning())
     this.persist(true)
     this.tick()
   }
 
-  /** 对准以后的小幅微调记作设备延迟，以后一直沿用；没对准时只是在改位置。大幅移动要重新核对 */
+  /** 微调只动这一次放映。点了「以后都这样」才记下来 */
   nudge(ms: number): void {
-    if (Math.abs(ms) <= 1000 && !(this.synced && this.refined)) {
-      this.clock.nudge(ms)
-      if (this.anchor) this.anchor.offset += ms
-    } else if (Math.abs(ms) <= 1000) {
-      const trimMs = Math.max(-TRIM_MAX_MS, Math.min(TRIM_MAX_MS, this.settings.trimMs + ms))
-      if (trimMs === this.settings.trimMs) { Toast.show('微调最多 3 秒，差得更多请用「10 秒」那两个', {replace: true}); return }
-      this.clock.nudge(trimMs - this.settings.trimMs)
-      this.update({trimMs})
-    } else {
-      this.quiet()
-      this.clock.nudge(ms)
-      this.synced = false
-      this.anchorHere()
-      if (this.clock.isRunning()) this.verify()
-    }
+    this.slideNow()
+    this.clock.nudge(ms)
+    if (Math.abs(ms) <= 1000) this.setShift(this.shiftMs + ms)
+    // 差这么多说明位置本来就不对
+    else if (this.clock.isRunning()) { this.startOver(); this.fromHere() }
     this.persist(true)
     this.tick()
     this.showPosition()
   }
 
+  private setShift(ms: number): void {
+    this.shiftMs = ms
+    this.phone.shift.set(ms ? aheadBy(ms) : '')
+  }
+
+  /** 每次都差这么多，多半是眼镜显示慢，记下来以后都用 */
+  keepShift(): void {
+    const trimMs = this.settings.trimMs + this.shiftMs
+    if (Math.abs(trimMs) > TRIM_MAX_MS) { Toast.show('最多记住 3 秒，差得更多请重新校准', {replace: true}); return }
+    this.setShift(0)
+    this.update({trimMs})
+    this.persist(true)
+  }
+
+  /** 撤掉这次的微调 */
   resetTrim(): void {
+    if (!this.shiftMs) return
+    this.slideNow()
+    this.clock.nudge(-this.shiftMs)
+    this.setShift(0)
+    this.persist(true)
+    this.tick()
+  }
+
+  /** 撤掉一直记着的那份 */
+  forgetTrim(): void {
+    this.slideNow()
     this.clock.nudge(-this.settings.trimMs)
     this.update({trimMs: 0})
     this.persist(true)
@@ -561,8 +732,25 @@ export class CinemaApp {
     if (!this.track) return
     this.typedAt = 0
     this.phone.findNote.set(FIND_HINT)
-    const {cues} = this.track, list = linesFrom(cues, this.clock.position() - this.settings.trimMs - 3000, CHOICES)
+    this.linesAt(this.clock.position() - this.settings.trimMs - 3000)
+  }
+
+  private linesAt(ms: number): void {
+    if (!this.track) return
+    const {cues, durationMs} = this.track, list = linesFrom(cues, ms, CHOICES)
     this.phone.choices.set(list.length ? list : linesBefore(cues, Infinity, CHOICES))
+    const at = Math.round(Math.min(1, Math.max(0, ms / durationMs)) * 1000)
+    // 正在拖的时候不能回写，会作废这次拖动
+    if (this.phone.browse.get() !== at) this.phone.browse.set(at)
+    this.phone.browseTime.set(formatTime(Math.max(0, ms)))
+  }
+
+  /** 拖动只换下面的列表，点中一句才改时间 */
+  browse(at: number): void {
+    if (!this.track) return
+    this.typedAt = 0
+    this.phone.findNote.set(FIND_HINT)
+    this.linesAt(at / 1000 * this.track.durationMs)
   }
 
   /** 列表不会自己滚动，免得手指落下时换了一句 */
@@ -570,7 +758,10 @@ export class CinemaApp {
     const track = this.track, list = this.phone.choices.get()
     if (!track) return
     const next = later ? linesFrom(track.cues, (list[list.length - 1]?.end ?? -1) + 1, CHOICES) : linesBefore(track.cues, list[0]?.start ?? 0, CHOICES)
-    if (next.length) this.phone.choices.set(next)
+    if (!next.length) return
+    this.phone.choices.set(next)
+    this.phone.browse.set(Math.round(Math.min(1, next[0]!.start / track.durationMs) * 1000))
+    this.phone.browseTime.set(formatTime(next[0]!.start))
   }
 
   private searchTyped(text: string): void {
@@ -581,7 +772,7 @@ export class CinemaApp {
     const near = this.clock.isRunning() ? this.clock.position() - this.settings.trimMs : undefined
     const hits = searchLines(track.cues, text, CHOICES, near)
     this.phone.choices.set(hits)
-    this.phone.findNote.set(hits.length ? '点你刚才听到的那一句' : '没找到，换两个听得清的词试试')
+    this.phone.findNote.set(hits.length ? '点刚才听到的那句' : '没找到，换两个词试试')
   }
 
   pickLine(line: LineChoice): void {
@@ -592,108 +783,153 @@ export class CinemaApp {
     this.quiet()
     this.phone.error.set('')
     this.clock.start(film + this.settings.trimMs)
-    // 点的是正在说的那句，误差只有几百毫秒；搜出来的只是大概位置
-    this.synced = !searched
-    this.anchorHere()
-    this.picked = !searched
+    this.startOver()
     this.micTries = 0
     this.phone.playing.set(true)
-    this.verify()
+    // 点的是正在说的那句，误差只有几百毫秒，用波形收一下就好；搜出来的只是大概位置
+    if (searched || this.micDenied) this.fromHere()
+    else {
+      this.phone.locked.set(false)
+      this.phone.sure.set(false)
+      this.wanted = this.keep = true
+      this.recognized(this.here())
+    }
     this.persist(true)
     this.tick()
     if (searched) {
       this.typedAt = 0
       this.phone.find.set('')
-      this.phone.choices.set(linesFrom(track.cues, film - 1000, CHOICES))
-      this.phone.findNote.set('已经跳到附近。听到下面哪一句开口，再点一次就准了')
+      this.linesAt(film - 1000)
+      this.phone.findNote.set('到附近了。再点一次刚开口的那句就准')
       return
     }
     this.phone.page.set('play')
   }
 
-  jump(): void {
-    const at = parseTime(this.phone.jump.get())
-    if (at === null) { this.fail('时间写成 1:23:45 这样'); return }
+  /** 从这个影片时间开始走 */
+  seekTo(ms: number): void {
+    if (!this.track) return
     this.phone.error.set('')
     this.quiet()
-    this.clock.start(at + this.settings.trimMs)
-    this.synced = false
-    this.anchorHere()
+    this.clock.start(ms + this.settings.trimMs)
+    this.startOver()
     this.phone.playing.set(true)
-    this.phone.sync.set('按你填的时间播放')
-    this.verify()
+    this.fromHere()
     this.persist(true)
     this.tick()
   }
 
-  private anchorHere(): void {
-    const t = now()
-    // 之前录下的声音对应的是旧位置，不能再拿来比对
+  /** 识别用不了时去改了设置：回来就用新的接着听，不用先停再点 */
+  private tryEar(): void {
+    // 试听还占着麦克风，它结束时会自己接着校准
+    if (this.testing || !this.wanted || this.synced || this.earOut || this.session || !this.phone.earDown.get()) return
+    this.phone.earDown.set(false)
+    this.calibrate(true)
+  }
+
+  /** 没有英文的字幕只能自己对：没在走的时候可以拖进度条 */
+  drag(at: number): void {
+    if (!this.track || this.clock.isRunning()) return
+    this.clock.seek(at / 1000 * this.track.durationMs)
+    this.startOver()
+    if (this.clock.position() < 1000 && this.lastResume?.id === this.entry?.id) this.forget()
+    this.persist(true)
+    this.showPosition()
+  }
+
+  /** 拖到一半被系统打断：位置没动，显示也要回来 */
+  dragEnd(): void { this.showPosition() }
+
+  /** 手指还没抬起：先把时间给人看 */
+  dragging(at: number): void {
+    if (this.track && !this.clock.isRunning()) this.phone.position.set(formatTime(at / 1000 * this.track.durationMs))
+  }
+
+  /** 影片时间比 now() 多多少，不含显示延迟 */
+  private here(): number { return this.clock.position() - this.settings.trimMs - now() }
+
+  /** 位置是新定的：之前录下的声音和微调都不算数了 */
+  private startOver(): void {
     this.fine = null
-    this.refined = false
-    this.picked = false
-    this.shift = null
-    this.found = null
-    this.early = null
-    this.anchor = {offset: this.clock.position() - this.settings.trimMs - t, at: t, rate: this.anchor?.rate ?? 1, good: t}
+    this.synced = false
+    this.early = this.found = this.heardAt = this.slide = this.settling = null
+    this.doubt = this.twice = false
+    this.setShift(0)
   }
 
-  /** 字幕已经在走，后台听台词核对位置 */
-  private verify(): void {
-    if (this.phone.hasEn.get() && !this.micDenied) this.syncByEar(true)
-    else this.phone.sync.set(this.micDenied ? NO_MIC : '正在放映')
+  /** 字幕已经在走，但只是个大概位置：能听就自动校准一次，不能听就照它走 */
+  private fromHere(): void {
+    this.trusted = true
+    if (this.phone.hasEn.get() && !this.micDenied) this.calibrate(true)
+    else if (this.micDenied) this.lock('warn', NO_MIC)
+    else this.lock('idle', '按时间线走')
   }
 
-  /** 停掉麦克风和对轨定时器，字幕照走 */
+  /** 停掉麦克风和校准用的定时器，字幕照走 */
   private quiet(): void {
     clearTimeout(this.limitTimer)
     clearTimeout(this.earRetry)
     this.stopListening()
     this.stopFine()
+    this.phone.level.set(0)
+    this.phone.metered.set(false)
+    this.phone.heardFor.set(0)
   }
 
   stopSync(): void {
+    if (this.clock.isRunning()) { this.lock('idle', '已停止校准，字幕照走'); return }
     this.wanted = false
     this.quiet()
-    this.phone.sync.set(this.clock.isRunning() ? '已停止自动对轨，字幕照常走' : '已停止自动对轨')
+    this.say('idle', '已停止校准')
   }
 
-  /** 手机回到前台。锁屏时麦克风会被系统停掉，没恢复就再开一次 */
+  /** 手机回到前台。锁屏时麦克风会被系统停掉，还没校准完就接着来 */
   wake(): void {
     if (this.phone.mode.get() !== 'track' || !this.wanted || this.phone.listening.get()) return
     this.micTries = 0
     this.drops = 0
-    this.syncByEar(this.clock.isRunning(), true)
+    // 多半是锁屏打断的，下次进影院模式再提醒一次
+    if (this.settings.darkTold) this.update({darkTold: false})
+    this.calibrate(true)
   }
 
   /** 识别恢复或该再听一轮了 */
   private listenAgain(): void {
+    if (this.synced) return
     this.earOut = false
-    if (this.synced) this.verify()
-    else this.syncByEar(false, true)
+    this.calibrate(true)
   }
 
-  /** 第一步：听几句台词，找到影片放到哪里。auto：不是用户点的，重试次数接着算 */
-  syncByEar(recheck = false, auto = recheck): void {
+  /**
+   * 校准一次：听几句台词认出位置，用波形收掉最后一点误差，然后关掉麦克风，之后只按时间线走。
+   * 字幕已经在走的话，听准之前不动它。auto：不是用户点的，重试次数接着算。
+   */
+  calibrate(auto = false): void {
     const track = this.track
     if (!track || !this.phone.hasEn.get()) return
     this.quiet()
     this.phone.error.set('')
     if (!this.aligner) this.aligner = new AutoAligner(track)
     this.aligner.reset()
-    this.recheck = recheck
-    this.early = null
-    this.trace('start', recheck ? 'recheck' : 'manual')
-    // 用户主动点了重新对轨，说明现在的位置不可信
-    // 影院信号时好时坏，用户再点一次就再连一次
+    this.trace('start', auto ? 'auto' : 'manual')
+    this.slideNow()
+    this.phone.locked.set(false)
+    this.phone.sure.set(false)
     this.wanted = true
+    const keep = this.clock.isRunning() && this.trusted
+    // 自动重试接着算时间，不然没有信号时会一直听下去
+    if (!auto || !keep || !this.keep) this.began = now()
+    this.keep = keep
+    this.synced = false
+    this.early = this.found = this.heardAt = this.settling = null
+    // 影院信号时好时坏，用户再点一次就再连一次
     if (!auto && this.settings.engine === 'cloud') this.earOut = false
-    if (!auto) { this.hunts = 0; this.micTries = 0; this.drops = 0; this.goodMic = ''; this.losses = 0; this.micDenied = false; this.phone.earDown.set(false) }
-    if (!recheck) { this.synced = false; this.refined = false; this.found = null }
+    if (!auto) { this.fine = null; this.doubt = this.twice = false; this.hunts = 0; this.micTries = 0; this.drops = 0; this.goodMic = ''; this.losses = 0; this.micDenied = false; this.phone.earDown.set(false) }
+    if (!this.fine) this.freshFine(track)
     if (this.earOut) { this.startFine(); this.waitEar(); return }
     this.retries = 0
-    this.phone.sync.set(recheck ? '正在核对位置' : '正在听台词，找影片放到哪里')
-    this.limitTimer = setTimeout(() => this.coarseFailed('这一段对白太少，没听出来'), this.recheck && this.refined ? CHECK_LIMIT_MS : LISTEN_LIMIT_MS)
+    this.say('listen', this.keep ? '正在重新校准，字幕照走' : '正在听台词')
+    this.limitTimer = setTimeout(() => this.coarseFailed(), LISTEN_LIMIT_MS)
     this.listen()
   }
 
@@ -709,41 +945,25 @@ export class CinemaApp {
     if (this.peek(heard) || !heard.isFinal) return
     const result = this.aligner.feed(heard)
     if (result.status !== 'locked' || result.offsetMs === undefined) {
-      if (result.status === 'candidate' && !this.early) this.phone.sync.set('听到相近的台词，再确认一句')
+      if (result.status === 'candidate' && !this.early) this.say('listen', '听到相近的，再等一句')
       return
     }
+    // 整句的文字到得更晚，和半句认出的是同一处就不拿它覆盖
+    const same = !!this.early && Math.abs(this.early.offset - result.offsetMs) < EARLY_AGREE_MS
+    const offset = same ? middle(this.early!.all) : result.offsetMs
     const samples = result.samples ?? 1
     // 字幕已经在走时，要几句互相印证才动它，免得听错一句就跳开
-    if (this.recheck && samples < (heard.clip ? 2 : 3)) return
-    const a = this.anchor
-    const off = a ? Math.abs(result.offsetMs - a.offset - (a.rate - 1) * (now() - a.at)) : Infinity
-    if (this.recheck && this.synced && off < FIRST_RADIUS_MS) {
-      // 听台词只准到一两秒，说明位置没错就够了，不拿它覆盖更准的波形结果
-      this.stopListening()
-      clearTimeout(this.limitTimer)
-      this.startFine()
-      return
-    }
-    if (off > FIRST_RADIUS_MS) this.fine = null
-    // 整句的文字到得更晚，和半句认出的是同一处就不拿它覆盖
-    if (!this.early || off > FIRST_RADIUS_MS) this.place(result.offsetMs, a?.rate ?? 1)
+    if (samples >= (this.keep && !heard.clip ? 3 : 2)) { this.recognized(offset); return }
+    if (this.keep || this.doubt) return
+    this.place(offset)
     this.phone.playing.set(true)
-    this.persist(true)
-    this.showPosition()
-    if (!this.recheck && samples < 2) { this.phone.sync.set('已对上，再听一句确认'); return }
-    this.synced = true
-    this.refined = false
-    this.shift = null
-    this.stopListening()
-    clearTimeout(this.limitTimer)
-    this.startFine()
-    if (!this.recheck) this.flash('已对上')
+    this.say('listen', '对上了，再确认一句')
   }
 
   /** 一句话没说完就先定位，换一句再认出同一个位置才算对上。返回 true 表示已经对上 */
   private peek(heard: Heard): boolean {
     // 声音积压后才识别出来的，到得有多晚说不准，等整句带着录音时间再说
-    if (this.recheck || this.synced || heard.delayed) return false
+    if (this.synced || heard.delayed) return false
     // 对白常常一句只有三五个词，连着前几句一起认才够独特
     const old = this.tail.get(heard.id), words = heard.text.split(/\s+/).length
     // 记住最后一个词是什么时候冒出来的：整句的录音止点会把后面的配乐也算进去
@@ -770,77 +990,202 @@ export class CinemaApp {
       this.early = {id: heard.id, offset: p.offsetMs, all: [p.offsetMs], words}
       // 确认要靠新听到的话，不能拿同样的词再认一遍
       this.tail.clear()
-      this.fine = null
-      this.place(p.offsetMs, 1)
+      // 前后两次认的不一样，先不动，等下一句来定
+      if (this.keep || this.doubt || seen) return false
+      this.place(p.offsetMs)
       this.phone.playing.set(true)
-      this.persist(true)
-      this.showPosition()
-      this.phone.sync.set('已对上，再听一句确认')
+      this.say('listen', '对上了，再确认一句')
       return false
     }
-    // 每次出字早晚不一，取中间值最稳
-    this.place(seen.all.sort((x, y) => x - y)[seen.all.length >> 1]!, 1)
-    this.synced = true
-    this.refined = false
-    this.shift = null
-    this.stopListening()
-    clearTimeout(this.limitTimer)
-    this.startFine()
-    this.flash('已对上')
+    this.recognized(middle(seen.all))
     return true
   }
 
-  private coarseFailed(note: string): void {
+  private coarseFailed(): void {
     this.stopListening()
+    // 只有一句相近，后面再没对上：多半是预告片里的话，把字幕收起来接着找
+    if (this.clock.isRunning() && !this.trusted && !this.doubt) this.withdraw()
     this.startFine()
-    if (this.synced) return
-    if (this.earOut || ++this.hunts > HUNTS) { this.phone.sync.set(note + '。正在换一种办法找，要 2 到 5 分钟'); return }
-    this.phone.sync.set(note + '。可能还没到正片，会接着找')
+    if (this.keep) { this.say('listen', '还没听准，接着听，字幕照走'); return }
+    if (this.earOut || ++this.hunts > HUNTS) { this.say('listen', BY_RHYTHM); return }
+    this.say('listen', '好像还没到正片，会接着听')
     clearTimeout(this.earRetry)
     this.earRetry = setTimeout(() => this.listenAgain(), HUNT_AGAIN_MS)
   }
 
-  /** 最近一次对轨的时刻，查真机问题用。只记时间和字数，不记台词 */
+  /** 最近一次校准的时刻，查真机问题用。只记时间和字数，不记台词 */
   private trace(...what: (string | number)[]): void {
     this.steps = [...(what[0] === 'start' ? [] : this.steps), [Date.now(), ...what].join(' ')].slice(-80)
     this.phone.steps.set(this.steps.join('\n'))
   }
 
-  /** 把字幕放到指定位置。差得很少就不动，避免闪动 */
-  private place(offset: number, rate: number): void {
-    const t = now()
-    this.anchor = {offset, at: t, rate, good: t}
-    this.follow()
-    this.trace('place', Math.round(offset + t))
+  /** 认出影片放到哪里了。差得多就先挪过去，剩下几百毫秒交给波形 */
+  private recognized(offset: number): void {
+    this.synced = this.trusted = true
+    this.stopListening()
+    clearTimeout(this.limitTimer)
+    const off = Math.abs(offset - this.here())
+    this.twice = this.doubt && off < EARLY_AGREE_MS
+    if (!(this.keep || this.twice) || off > EAR_SURE_MS) this.place(offset)
+    this.doubt = false
+    this.phone.playing.set(true)
+    this.say('listen', '已对上，再听一会儿就校准好')
+    this.heardAt = {offset, at: now()}
+    this.byWave = false
+    // 开始听得太早的话，前面多半是广告，不能拿来比
+    if (now() - this.fineSince > FIRST_SOUND_MS) this.fine = null
+    this.settling = {since: now(), asked: 0, last: null, far: false}
+    this.startFine()
+    if (!this.keep) this.flash('已对上')
   }
 
-  private follow(): void {
-    const a = this.anchor
-    if (!a) return
-    const t = now()
-    const target = t + a.offset + (a.rate - 1) * (t - a.at) + this.settings.trimMs
-    if (!this.clock.isRunning() || Math.abs(target - this.clock.position()) > 40) this.clock.start(target)
+  /** 只在校准途中用：把字幕放到指定位置 */
+  private place(offset: number): void {
+    const target = now() + offset + this.settings.trimMs
+    if (!this.clock.isRunning() || Math.abs(target - this.clock.position()) > SAME_MS) this.clock.start(target)
+    this.setShift(0)
+    this.trace('place', Math.round(target))
+    this.persist(true)
+    this.showPosition()
     this.tick()
   }
 
+  /** 台词认出的位置，换算到 t 这一刻 */
+  private heardOffset(t: number, speed = this.clock.rate()): number {
+    const heard = this.heardAt
+    return heard ? heard.offset + (speed - 1) * (t - heard.at) : this.here()
+  }
+
+  /** 校准有了结果。got 为空是没录够声音；sure：前后两次都有十足把握，而且一致 */
+  private conclude(got: Miss | null, sure = false): void {
+    if (this.byWave && !(got && got.sure >= SETTLE_HALF_SURE)) {
+      if (this.keep) { this.notHeard(); return }
+      // 预告片里也有人说话，节奏碰巧像就会认错。把字幕收起来接着找
+      if (++this.hunts <= HUNTS) { this.withdraw(); this.calibrate(true); return }
+    } else if (!this.keep && !this.twice && !(got && got.sure >= SETTLE_HALF_SURE) && ++this.hunts <= HUNTS) {
+      this.trusted = false
+      this.doubt = true
+      this.fine = null
+      this.calibrate(true)
+      return
+    }
+    const t = now(), known = this.heardOffset(t) + (got && got.sure >= SETTLE_HALF_SURE ? got.miss : 0)
+    this.trace('settle', Math.round(known - this.here()), (got?.sure ?? 0).toFixed(2), Math.round(got?.seconds ?? 0))
+    // 没把握时记台词被认出的那一刻：之后的位置是按现在的速度推的，不能拿来测速度
+    const heard = this.heardAt
+    if (sure) this.remember(t, t + known, true)
+    else if (heard) this.remember(heard.at, heard.at + heard.offset, false)
+    if (Math.abs(known - this.here()) > (this.keep && !sure ? UNSURE_MS : SAME_MS)) this.slide = {offset: known, at: t}
+    if (sure) this.lock('good', '已校准')
+    else this.lock('warn', '大概对上了，可能差半秒')
+    this.flash(sure ? '已校准' : '大概对上了')
+  }
+
+  /** 位置认错了：把已经走起来的字幕收掉，声音也从头录 */
+  private withdraw(): void {
+    this.clock.pause()
+    this.clock.seek(0)
+    this.forget()
+    this.phone.playing.set(false)
+    this.synced = false
+    this.early = this.found = this.heardAt = this.settling = this.fine = null
+    this.doubt = false
+    this.tick()
+  }
+
+  private notHeard(): void {
+    this.lock('warn', '没听准，照原来的走')
+    this.flash('没听准，照原来的走')
+  }
+
+  /** 校准到此为止：关掉麦克风。从这里起，只有用户的操作能动时间线 */
+  private lock(tone: Tone, note: string): void {
+    this.quiet()
+    this.wanted = this.keep = false
+    this.trusted = true
+    this.settling = null
+    this.doubt = this.twice = false
+    this.phone.earDown.set(false)
+    this.phone.locked.set(true)
+    this.phone.sure.set(tone === 'good')
+    this.say(tone, note)
+    this.trace('lock', Math.round(this.clock.position()))
+    this.persist(true)
+    this.tick()
+  }
+
+  /** 挪的那一下放在没有字幕的空当里，看不出来 */
+  private slideNow(whenClear = false): void {
+    const s = this.slide
+    if (!s) return
+    const t = now(), at = this.clock.position()
+    const target = t + s.offset + (this.clock.rate() - 1) * (t - s.at) + this.settings.trimMs
+    if (whenClear && t - s.at < GAP_WAIT_MS && (this.cursor?.at(at) || this.cursor?.at(target))) return
+    this.slide = null
+    this.clock.seek(target)
+    this.setShift(0)
+    this.trace('slide', Math.round(target - at))
+    this.persist(true)
+  }
+
+  /** 和上一次校准比，隔得够久就能看出影片到底放得多快。全对不上，说明中间停过或换过位置 */
+  private learnSpeed(at: number, film: number, sure: boolean): boolean {
+    const m = this.mark
+    if (!m) return false
+    const fits = SPEEDS.filter(speed => Math.abs(film - m.film - speed * (at - m.at)) <= SPEED_FIT_MS)
+    // 有一次没十足把握，差出来的就可能是认错了位置，不能拿来改速度
+    if (sure && m.sure && fits.length === 1 && fits[0] !== this.clock.rate() && this.clock.rate() !== PAL) {
+      this.clock.setRate(fits[0]!)
+      this.trace('speed', fits[0]!.toFixed(4))
+    }
+    return fits.length > 0
+  }
+
+  /** 记下这次校准的位置，留给下一次比。隔得越久看得越清，所以早先那次可靠就一直留着 */
+  private remember(at: number, film: number, sure: boolean): void {
+    const known = this.learnSpeed(at, film, sure)
+    if (!known || !this.mark?.sure && sure) this.mark = {at, film, sure}
+  }
+
   // ---------- 第二步：波形精校 ----------
+
+  private freshFine(track: Track): FineAligner {
+    this.fineSince = now()
+    return this.fine = new FineAligner(track)
+  }
+
+  /** 界面上的圈跟着真实音量动：没收到声音，它就不动 */
+  private loud(pcm: Int16Array): void {
+    const t = now()
+    if (t - this.loudAt < LEVEL_EVERY_MS || !pcm.length) return
+    this.loudAt = t
+    let sum = 0
+    for (const v of pcm) sum += v * v
+    // 影院里大约在 -60 到 -20 分贝之间
+    const db = 10 * Math.log10(sum / pcm.length / 32768 ** 2 + 1e-10)
+    this.phone.metered.set(true)
+    this.phone.level.set(Math.round(Math.min(1, Math.max(0, (db + 60) / 40)) * 10) / 10)
+  }
 
   /** 只在本机比对“什么时候有人说话”，不识别也不上传 */
   private startFine(): void {
     if (!this.track) return
     this.stopFine()
-    if (!this.fine) this.fine = new FineAligner(this.track)
-    else this.fine.gap()
-    const fine = this.fine, epoch = ++this.epoch
-    if (this.anchor) this.anchor.good = now()
+    if (this.fine) this.fine.gap()
+    const fine = this.fine ?? this.freshFine(this.track), epoch = ++this.epoch
     this.phone.listening.set(true)
-    this.phone.sync.set(this.synced ? '已对上' : '正在听影片的声音找位置')
+    if (!this.synced) this.say('listen', this.keep ? '正在重新校准，字幕照走' : this.earOut ? BY_RHYTHM : '正在听影片的声音')
     // 开和关都排队：整个应用只有一路录音，前一次没收完就开会互相打断
     const opening = within(this.micIdle, MIC_WAIT_MS).then(async () => {
       if (epoch !== this.epoch) return
       const stop = await this.capture((pcm, rate) => {
         if (epoch !== this.epoch) return
-        if (pcm.some(v => v !== 0)) { this.lastSound = now(); this.micTries = 0; if (this.micNow) this.goodMic = micKey(this.micNow) }
+        this.loud(pcm)
+        if (pcm.some(v => v !== 0)) {
+          if (this.micTries && this.synced) this.say('listen', this.keep ? '正在重新校准，字幕照走' : '已对上，再听一会儿就校准好')
+          this.lastSound = now()
+          this.micTries = 0
+          if (this.micNow) this.goodMic = micKey(this.micNow) }
         fine.push(pcm, rate, now())
       }, () => { if (epoch === this.epoch) fine.gap() }, () => { if (epoch === this.epoch) this.fineLost() })
       if (epoch !== this.epoch) { await stop().catch(() => undefined); return }
@@ -850,7 +1195,6 @@ export class CinemaApp {
     this.micIdle = opening.catch(() => undefined)
     opening.catch((e: unknown) => { if (epoch === this.epoch) this.micFailed(errorDetail(e)) })
     this.fineTimer = setInterval(() => this.refine(), FINE_EVERY_MS)
-    if (!this.earOut && this.synced) this.checkTimer = setTimeout(() => this.verify(), this.track.jumpy ? CHECK_JUMPY_MS : CHECK_MS)
   }
 
   /** 录着录着断了。偶尔一次就原样再开，刚开就断的要换一个 */
@@ -864,8 +1208,9 @@ export class CinemaApp {
   private denied(): void {
     this.micDenied = true
     this.wanted = false
-    this.phone.sync.set(NO_MIC)
-    this.fail('没有麦克风权限。请在系统设置里允许 RayNeo AI 使用麦克风，再点「自动对轨」。')
+    if (this.clock.isRunning()) this.lock('warn', NO_MIC)
+    else this.say('warn', NO_MIC)
+    this.fail('没有麦克风权限。到「设置」里允许 RayNeo AI 用麦克风，再点「校准」。')
   }
 
   /** 录不到声音：先重试几次，还不行就明说，不让人干等 */
@@ -877,97 +1222,97 @@ export class CinemaApp {
       return
     }
     if (++this.micTries > MIC_RETRIES) {
-      this.phone.sync.set('录不到声音，自动对轨停了。点「听到哪句，点哪句」也能对准')
-      this.fail(`没有收到声音（${detail || '原因不明'}）。确认眼镜已连接，并关掉其他正在录音或识别的功能，再点「自动对轨」。`)
+      const last = this.settling?.last ?? null
+      if (this.byWave && this.settling && !this.keep && !(last && last.sure >= SETTLE_HALF_SURE)) this.withdraw()
+      if (this.settling) this.conclude(last)
+      else if (this.clock.isRunning()) this.lock('warn', '录不到声音，字幕照走')
+      else this.say('warn', '录不到声音，校准停了')
+      this.fail('没有收到声音。看看眼镜连上没有，再关掉别的录音功能。也可以点「选台词」对准。')
       return
     }
-    this.phone.sync.set(`没录到声音，正在重试（第 ${this.micTries} 次）`)
+    this.say('warn', `没有声音，正在重试（${this.micTries}/${MIC_RETRIES}）`)
     this.micTimer = setTimeout(() => this.startFine(), 1500 * this.micTries)
   }
 
   private refine(): void {
-    const a = this.anchor
+    const s = this.settling, t = now()
     if (!this.fine) return
-    if (!this.lastSound) { this.follow(); return }
-    if (now() - this.lastSound > MIC_SILENT_MS) {
+    if (s && t - s.since > SETTLE_LIMIT_MS) { this.conclude(s.last); return }
+    if (this.keep && !this.synced && t - this.began > KEEP_LIMIT_MS) {
+      this.notHeard()
+      return
+    }
+    if (!this.lastSound) return
+    if (t - this.lastSound > MIC_SILENT_MS) {
       const epoch = this.epoch
       void audioCapture.status().then(s => s.terminal?.reason ?? (s.deliveryFailed ? '声音传输失败' : s.streaming ? '只收到静音' : '录音已停'), () => '没有声音')
         .then(why => { if (epoch === this.epoch) this.micFailed(why) })
       return
     }
-    if (!this.synced || this.earOut) void this.seek()
-    if (!a || !this.clock.isRunning()) return
-    const t = now()
-    const expected = a.offset + (a.rate - 1) * (t - a.at)
-    if (!this.synced) { this.follow(); return }
-    const sure = this.refined || this.picked
-    const r = this.fine.estimate(t, expected, sure ? RADIUS_MS : FIRST_RADIUS_MS)
-    if (r && r.confidence >= FINE_CONFIDENCE) {
-      const by = r.offsetMs - expected
-      if (sure && Math.abs(by) > SHIFT_MS && r.confidence < SHIFT_SURE) {
-        if (!this.shift || Math.abs(by - this.shift.by) > SHIFT_MS) this.shift = {by, since: t}
-        if (t - this.shift.since < (this.refined ? SHIFT_HOLD_MS : SHIFT_HOLD_MS / 3)) { this.follow(); return }
-      }
-      this.shift = null
-      this.synced = true
-      this.refined = true
-      this.picked = false
-      this.place(r.offsetMs, r.rate)
-      this.phone.sync.set('已对准，会自动保持')
-      return
+    if (!s) { void this.seek(); return }
+    if (t - s.asked < SETTLE_EVERY_MS) return
+    s.asked = t
+    const at = (speed: number): Miss | null => {
+      const heard = this.heardOffset(t, speed), found = this.fine!.settle(t, heard, speed)
+      return found && {...found, miss: found.offsetMs - heard}
     }
-    this.follow()
-    if (this.synced && !this.earOut && t - a.good > FINE_LOST_MS) this.verify()
+    const got = at(this.clock.rate()), last = s.last
+    if (!got) return
+    this.phone.heardFor.set(Math.min(1, got.seconds / SETTLE_SOUND_S))
+    if (this.pal && got.sure < SETTLE_SURE && got.seconds >= SETTLE_SOUND_S) {
+      const other = this.clock.rate() === PAL ? 1 : PAL, found = at(other)
+      if (found && found.sure >= SETTLE_SURE && found.fit > got.fit + FAR_MARGIN) {
+        // 对白少的地方分数忽高忽低，连着两次胜出才换
+        if (!s.far) { s.far = true; return }
+        this.clock.setRate(other)
+        this.mark = null
+        this.trace('speed', other.toFixed(4))
+        s.last = found
+        s.far = false
+        return
+      }
+    }
+    s.far = false
+    s.last = got
+    if (last && last.seconds >= SETTLE_SOUND_S && Math.min(last.sure, got.sure) >= SETTLE_SURE && Math.abs(got.miss - last.miss) <= SETTLE_AGREE_MS) this.conclude(got, true)
   }
 
-  /** 不靠识别，用“什么时候有人说话”在片子里找位置；已对准时用来发现突变 */
+  /** 不靠识别，用“什么时候有人说话”在片子里找位置 */
   private async seek(): Promise<void> {
-    const fine = this.fine, track = this.track, epoch = this.epoch, watching = this.synced
-    if (!fine || !track || this.seeking) return
-    const here = () => { const a = this.anchor, t = now(); return a && this.clock.isRunning() ? t + a.offset + (a.rate - 1) * (t - a.at) : null }
-    const at = here()
+    const fine = this.fine, epoch = this.epoch
+    if (!fine || this.seeking) return
+    const at = this.clock.isRunning() ? now() + this.here() : null
     this.seeking = true
     try {
-      const stale = () => epoch !== this.epoch || fine !== this.fine || watching !== this.synced
-      const around = (ms: number, windowMs?: number) => fine.locate(now(), {
-        ...(at === null ? {} : {fromMs: at - ms, toMs: at + ms}), ...(windowMs ? {windowMs} : {}),
-      })
+      const stale = () => epoch !== this.epoch || fine !== this.fine || this.synced
+      const around = (at: number, ms: number) => fine.locate(now(), {fromMs: at - ms, toMs: at + ms})
       let need = SEEK_CONFIDENCE
       let r
-      if (watching) { need = WATCH_CONFIDENCE; r = await around(SEEK_NEAR_MS, WATCH_WINDOW_MS) }
-      else if (at === null) r = await fine.locate(now())
+      if (at === null) r = await fine.locate(now())
       else {
         need = SEEK_HINT_CONFIDENCE
-        r = await around(SEEK_HINT_MS)
+        r = await around(at, SEEK_HINT_MS)
         if (stale()) return
-        if (r && r.confidence < need) { need = SEEK_FAR_CONFIDENCE; r = await around(SEEK_NEAR_MS) }
+        if (r && r.confidence < need) { need = SEEK_FAR_CONFIDENCE; r = await around(at, SEEK_NEAR_MS) }
         if (stale()) return
         if (r && r.seconds > SEEK_NEAR_FOR_S && r.confidence < need) { need = SEEK_CONFIDENCE; r = await fine.locate(now()) }
       }
       if (stale()) return
-      if (!watching) this.phone.sync.set(r ? `正在找位置，已听 ${Math.round(r.seconds)} 秒，通常要 2 到 5 分钟` : `${this.micLabel()}正在听，已录 ${Math.round((now() - this.micOpened) / 1000)} 秒，请让影片继续放`)
+      this.say('listen', this.keep ? '正在重新校准，字幕照走' : `听节奏找位置，已听 ${Math.round(r?.seconds ?? (now() - this.micOpened) / 1000)} 秒`)
       if (!r || r.confidence < need) return
-      const t = now(), current = here()
-      if (watching && current !== null && Math.abs(t + r.offsetMs - current) < RADIUS_MS) { this.found = null; return }
-      const last = this.found
+      const t = now(), last = this.found
       if (!last || Math.abs(last.offset - r.offsetMs) > SEEK_AGREE_MS) { this.found = {offset: r.offsetMs, at: t}; return }
-      if (t - last.at < (watching ? WATCH_APART_MS : SEEK_APART_MS)) return
-      this.found = null
-      // 突变之前的声音对应旧位置，会拖累之后的精校
-      if (watching) fine.reset()
+      if (t - last.at < SEEK_APART_MS) return
       this.synced = true
-      this.refined = false
-      this.shift = null
-      this.place(r.offsetMs, watching ? this.anchor?.rate ?? 1 : 1)
+      this.heardAt = {offset: r.offsetMs, at: t}
+      this.byWave = true
+      this.settling = {since: t, asked: 0, last: null, far: false}
+      // 只凭声音节奏找到的会认错，字幕本来就在走时，等收尾有把握了再挪
+      if (this.keep) { this.say('listen', '找到了，再听一会儿确认'); return }
+      this.place(r.offsetMs)
       this.phone.playing.set(true)
-      this.phone.sync.set('已对上')
-      if (!watching) {
-        this.flash('已对上')
-        clearTimeout(this.checkTimer)
-        if (!this.earOut) this.checkTimer = setTimeout(() => this.verify(), track.jumpy ? CHECK_JUMPY_MS : CHECK_MS)
-      }
-      this.persist(true)
-      this.showPosition()
+      this.say('listen', '已对上，再听一会儿就校准好')
+      this.flash('已对上')
     } finally { this.seeking = false }
   }
 
@@ -991,7 +1336,6 @@ export class CinemaApp {
 
   private stopFine(): void {
     clearInterval(this.fineTimer)
-    clearTimeout(this.checkTimer)
     clearTimeout(this.micTimer)
     this.lastSound = 0
     this.fineTimer = undefined
@@ -1003,18 +1347,7 @@ export class CinemaApp {
   }
 
   private async capture(onPcm: (pcm: Int16Array, rate: number) => void, onGap: () => void, onLost: () => void): Promise<() => Promise<void>> {
-    let expected = 0, odd = 0
-    return this.openMic((bytes, rate, channels, offset) => {
-      const all = new Int16Array(bytes.slice().buffer, 0, bytes.byteLength >> 1)
-      const length = Math.floor(all.length / channels)
-      // 无线传输丢了一段，后面的声音要重新计时。连续对不上说明宿主的编号不是这个含义，就不再看它
-      if (odd < 3 && expected > 0 && offset !== expected) { odd++; if (offset > expected) onGap() } else if (odd < 3) odd = 0
-      expected = offset + length
-      if (channels === 1) { onPcm(all, rate); return }
-      const mono = new Int16Array(length)
-      for (let i = 0; i < length; i++) mono[i] = all[i * channels]!
-      onPcm(mono, rate)
-    }, onLost)
+    return this.openMic(monoFrames(onPcm, onGap), onLost)
   }
 
   /** 由 main 接上：把画面放到眼镜上 */
@@ -1022,11 +1355,13 @@ export class CinemaApp {
   private glassesOpen: Promise<boolean> | null = null
 
   /** 眼镜画面在不在。没起来过就再试一次，同时只试一次 */
+  /** 放映中眼镜断开，手机上要看得出来 */
+  glassesSeen(visible: boolean): void { this.phone.glassesOff.set(!visible) }
+
   glassesUp(): Promise<boolean> {
     if (!this.openGlasses) return Promise.resolve(true)
     return this.glassesOpen ??= this.openGlasses().then(() => {
       this.trace('glasses on')
-      this.phone.glassesOff.set(false)
       return true
     }, e => {
       this.trace('glasses fail', errorDetail(e).slice(0, 80))
@@ -1055,7 +1390,7 @@ export class CinemaApp {
   }
 
   /** 整个应用只有一路录音，后一次等前一次关掉再开，否则前一次收尾时会把后一次也停掉 */
-  private async openMic(onFrame: (bytes: Uint8Array, rate: number, channels: number, offset: number) => void, onLost: () => void): Promise<() => Promise<void>> {
+  private async openMic(onFrame: OnFrame, onLost: () => void): Promise<() => Promise<void>> {
     const before = this.micTurn
     let done!: () => void
     this.micTurn = new Promise(resolve => { done = resolve })
@@ -1066,7 +1401,7 @@ export class CinemaApp {
     } catch (e) { done(); throw e }
   }
 
-  private async startMic(onFrame: (bytes: Uint8Array, rate: number, channels: number, offset: number) => void, onLost: () => void): Promise<() => Promise<void>> {
+  private async startMic(onFrame: OnFrame, onLost: () => void): Promise<() => Promise<void>> {
     let failure: unknown
     for (const source of await this.mics()) {
       let open = true
@@ -1161,7 +1496,10 @@ export class CinemaApp {
       pauseMs: 900,
       startPcm: cb => {
         const epoch = this.epoch
-        return this.openMic(cb, () => {
+        // 识别的同时波形也开始攒，认出位置后很快就能收尾
+        this.fine?.gap()
+        const wave = monoFrames((pcm, rate) => { this.loud(pcm); this.fine?.push(pcm, rate, now()) }, () => { this.fine?.gap() })
+        return this.openMic((bytes, rate, channels, offset) => { cb(bytes, rate, channels, offset); if (epoch === this.epoch) wave(bytes, rate, channels, offset) }, () => {
           if (epoch !== this.epoch) return
           // 不经过 syncByEar：那会把次数和三分钟的上限都清掉，一直断就一直重来
           if (++this.losses > MAX_LOSSES) { this.dropEar('麦克风一直断开', true); return }
@@ -1214,37 +1552,61 @@ export class CinemaApp {
 
   private startTicker(): void { if (!this.ticker) this.ticker = setInterval(() => this.tick(), TICK_MS) }
 
+  /** 定在下一次画面要变的那一刻：句首、句尾、翻页，或者整秒 */
+  private plan(at: number, cue: Cue | null): void {
+    clearTimeout(this.due)
+    this.due = undefined
+    if (!this.clock.isRunning() || !this.cursor) return
+    const edges = [(Math.floor(at / 1000) + 1) * 1000, this.cursor.next(at)?.start ?? Infinity]
+    if (cue) {
+      const length = Math.max(1, cue.end - cue.start), pages = this.pages(cue).length
+      edges.push(cue.start + length * (Math.floor((at - cue.start) / length * pages) + 1) / pages)
+    }
+    const wait = this.slide ? 100 : Math.max(1, Math.ceil((Math.min(...edges) - at) / this.clock.rate()))
+    this.dueAt = now() + wait
+    this.due = setTimeout(() => {
+      // 定时晚到会让字幕跟着晚，记下最严重的一次，方便查真机
+      const late = Math.round(now() - this.dueAt)
+      if (late > Math.max(100, this.latest * 1.5)) { this.latest = late; this.trace('late', late) }
+      this.tick()
+    }, wait)
+  }
+
   private lines(): number { return usableLines(this.settings) }
 
   private tick(): void {
-    if (this.previewing) return
+    const woke = catchUp()
+    // 之前录下的声音和现在的时间对不上了
+    if (woke) { this.trace('slept', woke); this.fine?.reset() }
+    this.slideNow(true)
     if (!this.cursor) return
-    const at = this.clock.position()
-    const cue = this.clock.isRunning() ? this.cursor.at(at) : null
-    this.paintCue(cue, at)
+    const at = this.clock.position(), running = this.clock.isRunning()
+    const cue = running ? this.cursor.at(at) : null
+    if (!this.previewing) this.paintCue(cue, at)
+    this.plan(at, cue)
     const second = Math.floor(at / 1000)
-    if (second !== this.lastSecond) {
-      this.lastSecond = second
-      this.showPosition()
-      this.persist(false)
-      // 影院帧率和字幕不同时要一直补片速，停了自动对轨也一样
-      if (this.anchor && this.clock.isRunning() && second % 10 === 0) this.follow()
-      if (this.track && at > this.track.durationMs + 60_000 && this.clock.isRunning()) this.finish()
-    }
+    if (second === this.lastSecond) return
+    this.lastSecond = second
+    this.showPosition()
+    this.persist(false)
+    if (this.track && at > this.track.durationMs + 60_000 && running) this.finish()
   }
+
+  private pages(cue: Cue): string[] { return cue.zh ? paginate(cue.zh, this.settings.fontSize, this.lines()) : [''] }
 
   private paintCue(cue: Cue | null, at: number): void {
     let zh = ''
-    if (cue?.zh) {
-      const pages = paginate(cue.zh, this.settings.fontSize, this.lines())
+    if (cue) {
+      const pages = this.pages(cue)
       zh = pages[Math.min(pages.length - 1, Math.floor((at - cue.start) / Math.max(1, cue.end - cue.start) * pages.length))]!
     }
     this.paint(zh, cue?.en?.replace(/\s+/g, ' ') ?? '')
   }
 
+  /** 手机上的镜像读的也是这两个状态，所以两边总是同一句 */
   private paint(zh: string, en: string): void {
     const v = this.view
-    if (v.captionZh.get() !== zh) { v.captionZh.set(zh); this.phone.nowZh.set(zh) }
+    if (v.captionZh.get() !== zh) v.captionZh.set(zh)
     if (this.settings.showEnglish && v.captionEn.get() !== en) v.captionEn.set(en)
   }
 
@@ -1252,7 +1614,11 @@ export class CinemaApp {
     const at = this.clock.position()
     this.phone.position.set(formatTime(at))
     this.phone.begun.set(at >= 1000)
-    this.phone.nextZh.set(this.cursor?.next(at)?.zh?.replace(/\n/g, ' ') ?? '')
+    const {track} = this
+    if (!track) return
+    this.phone.at.set(Math.round(Math.min(1, Math.max(0, at / track.durationMs)) * 1000))
+    const played = at < 1000 ? 0 : Math.min(BARS, Math.floor(at / track.durationMs * BARS) + 1), key = `${track.id}:${track.cues.length}:${played}`
+    if (this.phone.strip.get()[0]?.key !== key) this.phone.strip.set([{key, bars: this.bars, played}])
   }
 
   private finish(): void {
@@ -1260,7 +1626,7 @@ export class CinemaApp {
     this.phone.playing.set(false)
     this.wanted = false
     this.quiet()
-    this.phone.sync.set('影片结束')
+    this.say('idle', '影片结束')
     this.forget()
   }
 
@@ -1271,7 +1637,7 @@ export class CinemaApp {
     this.view.status.set(p.mode.get() === 'none' ? '在手机上选一部影片'
       : p.playing.get() ? ''
       : p.listening.get() ? '正在听影片的声音…'
-      : p.begun.get() ? '字幕已暂停' : '在手机上点「自动对轨」开始')
+      : p.begun.get() ? '字幕已暂停' : p.hasEn.get() ? '在手机上点「校准」' : '在手机上点「开始」')
   }
 
   private flash(text: string): void {
@@ -1283,19 +1649,26 @@ export class CinemaApp {
   /** 离开当前影片，释放麦克风和定时器 */
   leave(): void {
     this.closeMenu()
+    this.slideNow()
     this.persist(true)
     this.quiet()
     clearInterval(this.ticker)
+    clearTimeout(this.due)
     this.ticker = undefined
     this.clock.pause()
     this.phone.playing.set(false)
     this.phone.mode.set('none')
     this.phone.heard.set('')
     this.track = null; this.entry = null; this.cursor = null; this.aligner = null
-    this.fine = null; this.anchor = null
+    this.startOver()
+    this.phone.locked.set(false)
     this.phone.source.set('')
     this.phone.matches.set([])
-    this.phone.jump.set('')
+    this.used = null
+    this.spare = new Map()
+    this.phone.sure.set(false)
+    this.bars = []
+    this.phone.strip.set([])
     this.phone.earDown.set(false)
     this.phone.asrError.set('')
     this.phone.error.set('')
@@ -1315,7 +1688,8 @@ export class CinemaApp {
     this.lastSaved = now()
     // 放完了就不用再接着看
     if (this.clock.position() > this.track.durationMs) { this.forget(); return }
-    this.lastResume = {id: this.entry.id, saved: Date.now(), clock: {...this.clock.snapshot(Date.now())}}
+    // 还有一下没挪，存的就是旧位置：这时被系统关掉，回来要重新校准
+    this.lastResume = {id: this.entry.id, saved: Date.now(), locked: this.phone.locked.get() && !this.slide, sure: this.phone.sure.get(), shiftMs: this.shiftMs, clock: {...this.clock.snapshot(Date.now())}}
     void storage.set('resume', this.lastResume).catch(() => undefined)
   }
 
@@ -1338,18 +1712,23 @@ export class CinemaApp {
     const left = this.left(entry)
     if (!left || !this.lastResume) return
     this.clock.restore(this.lastResume.clock, Date.now())
+    if (!this.pal && Math.abs(this.clock.rate() - 1) > 0.01) this.pace()
     this.phone.playing.set(this.clock.isRunning())
-    this.phone.sync.set('已接上刚才的进度')
+    this.setShift(this.lastResume.shiftMs ?? 0)
     this.showPosition()
-    this.anchorHere()
-    if (this.clock.isRunning()) this.verify()
+    if (!this.clock.isRunning()) this.say('idle', '已接上刚才的进度')
+    // 离开前已经校准好的，时间线照样是准的，不用再听
+    else if (this.lastResume.locked) this.lock(this.lastResume.sure ? 'good' : 'idle', '已接上刚才的进度')
+    else this.fromHere()
   }
 
   /** 只在首页给一张卡片，点了才打开。自己打开就会开麦克风，得由用户决定 */
   private offerResume(): void {
     const entry = this.phone.entries.get().find(e => e.id === this.lastResume?.id)
     const left = entry && this.left(entry)
-    this.phone.resume.set(entry && left ? `${entry.title}　${formatTime(left.position())}` : '')
+    this.phone.resume.set(entry && left ? entry.title : '')
+    this.phone.resumeTime.set(left ? formatTime(left.position()) : '')
+    this.phone.resumeAt.set(entry && left ? Math.round(left.position() / entry.durationMs * 1000) : 0)
   }
 
   // ---------- 眼镜旋钮 ----------
@@ -1358,7 +1737,7 @@ export class CinemaApp {
     this.trace('knob', code, key ?? '')
     if (this.phone.mode.get() === 'none') return
     if (!this.view.menuOpen.get()) {
-      this.view.menuNote.set(this.phone.mode.get() === 'track' ? '字幕和声音对不上时调这里' : '')
+      this.view.menuNote.set(this.phone.mode.get() === 'track' ? '字幕慢了点「提前」，快了点「推后」' : '')
       this.view.menuOpen.set(true)
     }
     this.holdMenu()
@@ -1366,9 +1745,14 @@ export class CinemaApp {
   nudgeFromGlasses(ms: number): void {
     if (this.phone.mode.get() === 'track') {
       this.nudge(ms)
-      this.view.menuNote.set(this.phone.trim.get() || '已恢复原样')
+      this.view.menuNote.set(this.phone.shift.get() ? '已' + this.phone.shift.get() : '已恢复原样')
     }
     this.holdMenu()
+  }
+  calibrateFromGlasses(): void {
+    this.closeMenu()
+    this.calibrate()
+    if (this.keep) this.flash('正在校准，字幕先照走')
   }
   closeMenu(): void { clearTimeout(this.menuTimer); this.view.menuOpen.set(false) }
   private holdMenu(): void {
@@ -1391,8 +1775,13 @@ export class CinemaApp {
     this.previewing = true
     this.view.captionZh.set(paginate(SAMPLE + '，长一点的句子会这样换行', this.settings.fontSize, this.lines())[0]!)
     this.view.captionEn.set('English line looks like this')
+    this.limitPreview()
+  }
+
+  /** 正在放片就只占用五秒，不然一直开着给人看。听着听着对上了，也要让出来 */
+  private limitPreview(): void {
     clearTimeout(this.previewTimer)
-    this.previewTimer = setTimeout(() => this.endPreview(), 5000)
+    if (this.phone.playing.get()) this.previewTimer = setTimeout(() => this.endPreview(), 5000)
   }
   /** 示例字幕占着正片字幕的位置，离开样式页就要让开 */
   private endPreview(): void {
@@ -1402,17 +1791,6 @@ export class CinemaApp {
     this.view.captionZh.set('')
     this.view.captionEn.set('')
     this.tick()
-  }
-
-  raise(step: number): void {
-    const height = Math.min(100, Math.max(0, this.settings.height + step))
-    if (height === this.settings.height) Toast.show(step > 0 ? '已经最高了' : '已经最低了', {replace: true})
-    this.preview({height})
-  }
-  resize(step: number): void {
-    const fontSize = Math.min(44, Math.max(20, this.settings.fontSize + step))
-    if (fontSize === this.settings.fontSize) Toast.show(step > 0 ? '已经最大了' : '已经最小了', {replace: true})
-    this.preview({fontSize})
   }
 
   private pushSettings(): void {
@@ -1426,7 +1804,9 @@ export class CinemaApp {
     v.menuTop.set(top > CANVAS.height / 2 - ENGLISH_SIZE ? CANVAS.padY : CANVAS.height - CANVAS.padY - 84)
     p.fontSize.set(s.fontSize); p.height.set(s.height); p.lines.set(s.lines); p.showEnglish.set(s.showEnglish)
     p.provider.set(s.provider); p.engine.set(s.engine); p.mic.set(s.mic)
-    p.trim.set(s.trimMs ? `已${s.trimMs > 0 ? '提前' : '推后'} ${(Math.abs(s.trimMs) / 1000).toFixed(1)} 秒` : '')
+    p.trim.set(s.trimMs ? `每次都${aheadBy(s.trimMs)}` : '')
+    p.earReady.set(s.engine === 'host' || s.speechKey !== '')
+    p.atHome.set(s.atHome)
   }
 
   /** 输入框单独回填，免得改别的设置时冲掉还没保存的内容 */
@@ -1447,7 +1827,7 @@ export class CinemaApp {
   }
 
   /** 离开页面、切换服务、点测试时都把输入框存下来，不会看着像填了其实没存 */
-  private keepFields(): void {
+  keepFields(): void {
     const s = this.settings, p = this.phone
     const apiKey = p.apiKey.get().trim(), model = p.model.get().trim() || PROVIDERS[s.provider].model, speechKey = p.speechKey.get().trim()
     if (apiKey === s.keys[s.provider] && model === s.models[s.provider] && speechKey === s.speechKey) return
@@ -1495,7 +1875,9 @@ export class CinemaApp {
   /** 按现在选的麦克风和识别方式真的听一小段 */
   testMic(): Promise<void> {
     return this.busy('正在听，请放一段英文，或说几句英文…', async () => {
+      this.testing = true
       this.quiet()
+      this.fine = null
       this.phone.micResults.set([])
       await within(this.micIdle, MIC_WAIT_MS)
       let session: ListenSession<Timer> | undefined
@@ -1505,7 +1887,7 @@ export class CinemaApp {
           const bad = (text: string) => resolve({ok: false, text})
           try {
             session = this.newSession(this.recognizer(), h => {
-              if (h.text.trim().split(/\s+/).length > 2) resolve({ok: true, text: `听得清，可以自动对轨。刚才听到：${h.text}`})
+              if (h.text.trim().split(/\s+/).length > 2) resolve({ok: true, text: `听得清，可以校准。刚才听到：${h.text}`})
             }, s => {
               if (s.code?.startsWith('PERMISSION')) bad('没有麦克风权限。请在系统设置里允许 RayNeo AI 使用麦克风。')
               else if (s.code === 'ASR_SILENT') bad('没有声音。请确认眼镜已连接，并且没有别的功能在录音。')
@@ -1517,8 +1899,14 @@ export class CinemaApp {
       ])
       const old = session?.stop().catch(() => undefined)
       if (old) this.micIdle = old.then(() => undefined)
+      this.testing = false
       this.phone.micResults.set([result])
-      if (this.clock.isRunning()) this.verify()
+      // 试麦克风打断了校准，接着来
+      if (this.wanted) {
+        this.fine = null
+        if (!this.earOut) this.phone.earDown.set(false)
+        this.calibrate(true)
+      }
     })
   }
 }

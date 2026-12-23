@@ -10,6 +10,8 @@ export interface Track {
   /** 影片总时长，未知时取最后一条字幕结束时间 */
   durationMs: number
   cues: Cue[]
+  /** 影院里该走多快，合并中英文之前按英文定的 */
+  speed?: number
   /** 中文是网站逐行机翻的，建议重译 */
   zhMachine?: boolean
   /** 字幕来自剪断过的录制版本，和影院版的时间差会突然变化 */

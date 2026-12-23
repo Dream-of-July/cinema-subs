@@ -8,7 +8,7 @@ const FOCUSED = 0x0e3314
 let app: CinemaApp
 export function bindGlasses(model: CinemaApp): void { app = model }
 
-/** 平时只有字幕，没有可聚焦的节点，也就不会出现焦点框。转动旋钮才叫出微调菜单。 */
+/** 平时只有字幕，没有可聚焦的节点，也就不会出现焦点框。动一下旋钮才叫出菜单。 */
 export class GlassesScene extends UIScene {
   protected override onCreate(): void { this.setFocusWrapEnabled(true) }
 
@@ -36,7 +36,7 @@ export class GlassesScene extends UIScene {
 
 function MenuButton(label: string, action: () => void): UI {
   return Button({label}).style({
-    width: 156, height: 44, fontSize: 22, textColor: GREEN, backgroundColor: {normal: 0x000000, focused: FOCUSED}, borderRadius: 8,
+    width: 118, height: 44, fontSize: 22, textColor: GREEN, backgroundColor: {normal: 0x000000, focused: FOCUSED}, borderRadius: 8,
   }).onClick(action)
 }
 
@@ -51,11 +51,13 @@ function NudgeMenu(): UI {
   return Column({align: 'center'}, [
     Text({str: app.view.menuNote, align: 'center', gravity: 'center'}).style({width: 508, height: 30, fontSize: 18, textColor: GREEN, opacity: 0.5}),
     Row({}, [
-      MenuButton('字幕提前', () => app.nudgeFromGlasses(200)),
+      // 焦点先落在第一个上。误按到它也没事：没听准之前字幕不会动
+      app.phone.hasEn.get() ? Row({}, [MenuButton('校准', () => app.calibrateFromGlasses()), Space(12)]) : Space(0),
+      MenuButton('提前', () => app.nudgeFromGlasses(200)),
       Space(12),
-      MenuButton('字幕推后', () => app.nudgeFromGlasses(-200)),
+      MenuButton('推后', () => app.nudgeFromGlasses(-200)),
       Space(12),
-      MenuButton('收起', () => app.closeMenu()),
+      MenuButton('×', () => app.closeMenu()),
     ]),
   ]).style({width: 508, height: 84, backgroundColor: 0x000000, translateX: 16, translateY: app.view.menuTop})
 }

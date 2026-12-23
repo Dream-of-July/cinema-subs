@@ -1,31 +1,38 @@
 import type { Track } from './types.ts'
 
-export interface FineResult { offsetMs: number; rate: number; confidence: number; seconds: number }
+/** sure: how likely offsetMs is within 0.2 s of the truth, from 0 to 1. fit: compares answers for different speeds. */
+export interface Settled { offsetMs: number; sure: number; fit: number; seconds: number }
 
 const FRAME_MS = 20
 const HISTORY = 600_000 / FRAME_MS
 const MEAN_FRAMES = 5_000 / FRAME_MS
 const CLOCK_BUCKET_MS = 60_000
 const MAX_CLOCK_SKEW = 100e-6
-const RATES = [1, 24 / 23.976, 23.976 / 24]
-const WIDE_RADIUS_MS = 1000
-const MIN_SCORE = 0.08
-const RATE_MARGIN = 0.025
+/** settle() weighs the last five minutes at most, and looks up to 3 s either way. */
+const SETTLE_FRAMES = 300_000 / FRAME_MS
+const SETTLE_STEPS = 3000 / FRAME_MS
+const SETTLE_NEAR = 200 / FRAME_MS
+/** A line starting shows as the sound rising: 160 ms after compared with 160 ms before. */
+const RISE = 160 / FRAME_MS
+const ONSET_REACH = 12
+const ONSET_SHAPE = Array.from({ length: 2 * ONSET_REACH + 1 }, (_, i) => Math.exp(-(((i - ONSET_REACH) * FRAME_MS / 90) ** 2) / 2))
+/** Subtitles tend to stay up a little after the words, and to appear a little before them. */
+const LINGER = 60 / FRAME_MS
+const LEAD = 160 / FRAME_MS
+/** Speech changes slowly, so one second of it counts as about three independent observations. */
+const PER_SECOND = 3
+/** How far off a position found from a few recognised words usually is. */
+const EXPECTED_ERROR_MS = 600
 const FULL_TRUST_S = 300
 const LOCATE_STRIDE = 200 / FRAME_MS
 const LOCATE_REFINE = 400 / FRAME_MS
 const LOCATE_EXCLUSION = 2000 / FRAME_MS
 const LOCATE_PEAKS = 6
 const LOCATE_SLICE_MS = 5
-const DRIFT_CONFIDENCE = 0.03
-const DRIFT_SPAN_MS = 240_000
-const DRIFT_BREAK_MS = 1000
-const MAX_DRIFT_POINTS = 720
 
 interface Interval { start: number; end: number }
 interface CaptureClock { origin: number; skew: number }
 interface Biquad { b0: number; a1: number; a2: number }
-interface Peak { offsetMs: number; score: number; confidence(): number }
 interface LocateOptions { windowMs?: number; fromMs?: number; toMs?: number; pause?: () => Promise<void> }
 
 const defaultPause = () => new Promise<void>(resolve => { setTimeout(resolve, 0) })
@@ -48,14 +55,17 @@ function coarsePeaks(scores: Float64Array): number[] {
   return peaks
 }
 
-/** Select and merge the intervals that make up the binary speech mask. */
-export function fineTracks(track: Track): Interval[] {
+function spokenCues(track: Track): Interval[] {
   const english = track.cues.some(cue => cue.en?.trim())
-  const cues = track.cues.filter(cue => (english ? cue.en : cue.zh)?.trim()
+  return track.cues.filter(cue => (english ? cue.en : cue.zh)?.trim()
     && Number.isFinite(cue.start) && Number.isFinite(cue.end) && cue.end > cue.start)
     .sort((a, b) => a.start - b.start)
+}
+
+/** Select and merge the intervals that make up the binary speech mask. */
+export function fineTracks(track: Track): Interval[] {
   const intervals: Interval[] = []
-  for (const { start, end } of cues) {
+  for (const { start, end } of spokenCues(track)) {
     const previous = intervals[intervals.length - 1]
     if (previous && start <= previous.end) previous.end = Math.max(previous.end, end)
     else intervals.push({ start, end })
@@ -77,6 +87,7 @@ function biquad(frequency: number, sampleRate: number, highPass: boolean): Biqua
 
 export class FineAligner {
   private readonly intervals: Interval[]
+  private readonly onsets: number[]
   private readonly durationMs: number
   private readonly energy = new Float32Array(HISTORY)
   private readonly elapsed = new Float64Array(HISTORY)
@@ -108,21 +119,11 @@ export class FineAligner {
   private meanSum = 0
   private meanHead = 0
 
-  private readonly grid = new Float32Array(HISTORY)
-  private readonly sum = new Float64Array(HISTORY + 1)
-  private readonly count = new Uint16Array(HISTORY + 1)
-  private readonly positive = new Float64Array(HISTORY + 1)
-  private rateIndex = 0
-  private pendingRate = 0
-  private rateVotes = 0
-  private samplesAtVote = 0
-  private totalFrames = 0
   private resetVersion = 0
-  /** Film offset at the centre of each trusted window, where a wrong rate causes no bias. */
-  private drift: { at: number; offset: number }[] = []
 
   constructor(track: Track) {
     this.intervals = fineTracks(track)
+    this.onsets = [...new Set(spokenCues(track).map(cue => cue.start))]
     this.durationMs = track.durationMs
   }
 
@@ -186,32 +187,103 @@ export class FineAligner {
     this.gap()
     this.head = this.size = 0
     this.clocks.fill(undefined)
-    this.drift = []
-    this.rateIndex = this.pendingRate = this.rateVotes = this.samplesAtVote = this.totalFrames = 0
   }
 
-  estimate(now: number, expectedOffsetMs: number, radiusMs: number): FineResult | null {
-    if (!Number.isFinite(now) || !Number.isFinite(expectedOffsetMs) || !Number.isFinite(radiusMs)
-      || radiusMs < 0 || this.size < 60_000 / FRAME_MS || !this.intervals.length) return null
-    const { observed, total, norm, centre } = this.buildPrefix(now, radiusMs > WIDE_RADIUS_MS)
+  /**
+   * Refines a position already known to within a second or so. Two things are compared with the
+   * subtitles: when anyone is speaking, and when each line starts. The evidence is weighed against
+   * how far off such a position usually is, so with little to go on the answer stays close to it.
+   */
+  settle(now: number, expectedOffsetMs: number, rate = 1): Settled | null {
+    if (!Number.isFinite(now) || !Number.isFinite(expectedOffsetMs) || !this.onsets.length) return null
+    const frames = SETTLE_FRAMES
+    const grid = new Float32Array(frames)
+    this.captureGrid(now - frames * FRAME_MS, grid)
+    const sum = new Float64Array(frames + 1)
+    const count = new Uint16Array(frames + 1)
+    let squared = 0
+    for (let i = 0; i < frames; i++) {
+      const heard = !Number.isNaN(grid[i])
+      sum[i + 1] = sum[i] + (heard ? grid[i] : 0)
+      count[i + 1] = count[i] + Number(heard)
+      if (heard) squared += grid[i] * grid[i]
+    }
+    const observed = count[frames]
+    const total = sum[frames]
+    const norm = observed * squared - total * total
     const seconds = observed * FRAME_MS / 1000
     if (seconds < 60 || norm <= 0) return null
-    const filmNow = now + expectedOffsetMs
-    let peak: Peak | null
-    if (seconds >= 300 && this.totalFrames !== this.samplesAtVote) {
-      const peaks = RATES.map(rate => this.search(filmNow, radiusMs, rate, observed, total, norm))
-      this.chooseRate(peaks)
-      peak = peaks[this.rateIndex]
-    } else {
-      peak = this.search(filmNow, radiusMs, RATES[this.rateIndex], observed, total, norm)
+
+    const rise = new Float32Array(frames)
+    let rises = 0
+    let riseSquares = 0
+    for (let i = RISE; i < frames - RISE; i++) {
+      const value = (sum[i + RISE] - 2 * sum[i] + sum[i - RISE]) / RISE
+      if (value <= 0) continue
+      rise[i] = value
+      rises += value
+      riseSquares += value * value
     }
-    if (!peak || peak.score < MIN_SCORE) return null
-    const offsetMs = expectedOffsetMs + peak.offsetMs
-    const rate = RATES[this.rateIndex]
-    // Chance correlation shrinks with the square root of the time heard.
-    const confidence = peak.confidence() * Math.min(1, Math.sqrt(seconds / FULL_TRUST_S))
-    if (confidence >= DRIFT_CONFIDENCE) this.followDrift(centre, offsetMs + (now - centre) * (1 - rate))
-    return { offsetMs, rate, confidence, seconds }
+    const riseNorm = observed * riseSquares - rises * rises
+    // How much the sound rises around each frame, so a line costs one lookup per step below.
+    const rising = new Float32Array(frames)
+    for (let i = 0; i < frames; i++) {
+      if (!rise[i]) continue
+      const last = Math.min(2 * ONSET_REACH, i + ONSET_REACH)
+      for (let k = Math.max(0, i + ONSET_REACH - frames + 1); k <= last; k++) rising[i + ONSET_REACH - k] += rise[i] * ONSET_SHAPE[k]
+    }
+    const shapeSum = ONSET_SHAPE.reduce((a, b) => a + b, 0)
+    const shapeSquares = ONSET_SHAPE.reduce((a, b) => a + b * b, 0)
+
+    const toFrame = (film: number) => (film - now - expectedOffsetMs) / (FRAME_MS * rate) + frames
+    const reach = SETTLE_STEPS + LEAD
+    const spoken = this.intervals.map(({ start, end }) => ({ start: toFrame(start) - 0.5, end: toFrame(end) - 0.5 }))
+      .filter(({ start, end }) => end > -reach && start < frames + reach)
+    const onsets = this.onsets.map(start => Math.round(toFrame(start))).filter(at => at > -reach && at < frames + reach)
+
+    const speaking = (step: number): number => {
+      let speech = 0
+      let energy = 0
+      for (const { start, end } of spoken) {
+        const from = Math.max(0, Math.ceil(start - step))
+        const to = Math.min(frames, Math.ceil(end - step))
+        if (from >= to) continue
+        speech += count[to] - count[from]
+        energy += sum[to] - sum[from]
+      }
+      return speech > 0 && speech < observed ? correlation(observed, total, norm, speech, energy) : 0
+    }
+    const starting = (step: number): number => {
+      let lines = 0
+      let match = 0
+      for (const onset of onsets) {
+        const at = onset - step
+        if (at < 0 || at >= frames || count[at] === count[at + 1]) continue
+        lines++
+        match += rising[at]
+      }
+      const variance = riseNorm * (observed * lines * shapeSquares - (lines * shapeSum) ** 2)
+      return variance > 0 ? (observed * match - rises * lines * shapeSum) / Math.sqrt(variance) : 0
+    }
+    const evidence = (score: number) => score > 0 ? -0.5 * PER_SECOND * seconds * Math.log(1 - Math.min(0.99, score) ** 2) : 0
+
+    const weights: number[] = []
+    let best = 0
+    for (let step = -SETTLE_STEPS; step <= SETTLE_STEPS; step++) {
+      const away = step * FRAME_MS
+      // A position from recognised words is now and then further off than usual.
+      const expected = 0.98 * Math.exp(-(away ** 2) / 2 / EXPECTED_ERROR_MS ** 2) + 0.02 * Math.exp(-(away ** 2) / 2 / 2000 ** 2)
+      weights.push(evidence(speaking(step + LINGER)) + evidence(starting(step - LEAD)) + Math.log(expected))
+      if (weights[weights.length - 1] > weights[best]) best = weights.length - 1
+    }
+    let all = 0
+    let near = 0
+    weights.forEach((weight, i) => {
+      const share = Math.exp(weight - weights[best])
+      all += share
+      if (Math.abs(i - best) <= SETTLE_NEAR) near += share
+    })
+    return { offsetMs: expectedOffsetMs + (best - SETTLE_STEPS) * FRAME_MS, sure: near / all, fit: weights[best], seconds }
   }
 
   async locate(now: number, {
@@ -399,7 +471,6 @@ export class FineAligner {
     this.elapsed[this.head] = (this.frame + 0.5) * FRAME_MS
     this.clocks[this.head] = clock
     this.frame++
-    this.totalFrames++
     if (++this.head === HISTORY) this.head = 0
     if (this.size < HISTORY) this.size++
   }
@@ -414,206 +485,5 @@ export class FineAligner {
       const index = Math.floor((clock.origin - start + elapsed[slot] * (1 + clock.skew)) / FRAME_MS)
       if (index >= 0 && index < grid.length && Number.isNaN(grid[index])) grid[index] = energy[slot]
     }
-  }
-
-  private buildPrefix(now: number, wideSearch: boolean) {
-    const start = now - HISTORY * FRAME_MS
-    const { grid, sum, count } = this
-    this.captureGrid(start, grid)
-    let total = 0
-    let squared = 0
-    let observed = 0
-    let indices = 0
-    for (let i = 0; i < HISTORY; i++) {
-      const value = grid[i]
-      if (!Number.isNaN(value)) {
-        total += value
-        squared += value * value
-        observed++
-        indices += i
-      }
-      sum[i + 1] = total
-      count[i + 1] = observed
-    }
-    if (wideSearch && observed > 0) {
-      const mean = total / observed
-      let positive = 0
-      for (let i = 0; i < HISTORY; i++) {
-        if (grid[i] > mean) positive += grid[i] - mean
-        this.positive[i + 1] = positive
-      }
-    }
-    return { observed, total, norm: observed * squared - total * total,
-      centre: start + (observed ? indices / observed + 0.5 : 0) * FRAME_MS }
-  }
-
-  private search(filmNow: number, radiusMs: number, rate: number, observed: number, total: number, norm: number): Peak | null {
-    const steps = Math.floor(radiusMs / FRAME_MS)
-    const frameScale = 1 / (FRAME_MS * rate)
-    const origin = filmNow - HISTORY / frameScale
-    const starts: number[] = []
-    const ends: number[] = []
-    for (const { start, end } of this.intervals) {
-      if (end <= origin - radiusMs) continue
-      if (start >= filmNow + radiusMs) break
-      starts.push((start - origin) * frameScale - 0.5)
-      ends.push((end - origin) * frameScale - 0.5)
-    }
-    const first = Math.max(-steps, Math.floor((this.intervals[0].start - filmNow) / FRAME_MS))
-    const last = Math.min(steps, Math.ceil((this.intervals[this.intervals.length - 1].end - origin) / FRAME_MS))
-    if (first > last || !starts.length) return null
-    const { sum, count, positive } = this
-    const minSpeech = Math.ceil(observed * 0.08)
-    const scores = new Float64Array(last - first + 1).fill(NaN)
-    const score = (step: number): number => {
-      const cached = scores[step - first]
-      if (!Number.isNaN(cached)) return cached
-      let speech = 0
-      let energy = 0
-      const shift = step / rate
-      for (let i = 0; i < starts.length; i++) {
-        let start = Math.ceil(starts[i] - shift)
-        let end = Math.ceil(ends[i] - shift)
-        if (start < 0) start = 0
-        if (end > HISTORY) end = HISTORY
-        if (start < end) {
-          speech += count[end] - count[start]
-          energy += sum[end] - sum[start]
-        }
-      }
-      const value = speech < minSpeech || speech === observed ? -Infinity
-        : correlation(observed, total, norm, speech, energy)
-      scores[step - first] = value
-      return value
-    }
-
-    // A coarse block's required frames appear in every mask. Optional frames can
-    // only improve its covariance by contributing their positive centered energy.
-    const upperBound = (left: number, right: number): number => {
-      const minShift = left / rate
-      const maxShift = right / rate
-      const mean = total / observed
-      let required = 0
-      let possible = 0
-      let covariance = 0
-      for (let i = 0; i < starts.length; i++) {
-        const outerStart = Math.max(0, Math.ceil(starts[i] - maxShift))
-        const outerEnd = Math.min(HISTORY, Math.ceil(ends[i] - minShift))
-        if (outerStart >= outerEnd) continue
-        const innerStart = Math.max(outerStart, Math.ceil(starts[i] - minShift))
-        const innerEnd = Math.min(outerEnd, Math.ceil(ends[i] - maxShift))
-        possible += count[outerEnd] - count[outerStart]
-        covariance += positive[outerEnd] - positive[outerStart]
-        if (innerStart < innerEnd) {
-          const speech = count[innerEnd] - count[innerStart]
-          required += speech
-          covariance += sum[innerEnd] - sum[innerStart] - mean * speech - (positive[innerEnd] - positive[innerStart])
-        }
-      }
-      const low = Math.max(required, minSpeech)
-      const high = Math.min(possible, observed - 1)
-      if (low > high) return -Infinity
-      const variance = Math.min(low * (observed - low), high * (observed - high))
-      return observed * Math.max(0, covariance) / Math.sqrt(norm * variance) + 1e-10
-    }
-
-    const stride = radiusMs > WIDE_RADIUS_MS ? 5 : 1
-    let best = Math.max(first, Math.min(last, 0))
-    let bestScore = score(best)
-    const consider = (step: number) => {
-      const value = score(step)
-      if (value > bestScore) {
-        bestScore = value
-        best = step
-      }
-    }
-    for (let step = first; step < last; step += stride) consider(step)
-    consider(last)
-
-    const bounds: number[] = []
-    if (stride > 1) {
-      for (let block = first; block < last; block += stride) {
-        const right = Math.min(last, block + stride) - 1
-        const bound = block + 1 <= right ? upperBound(block + 1, right) : -Infinity
-        bounds.push(bound)
-        if (bound <= bestScore) continue
-        for (let step = block + 1; step <= right; step++) consider(step)
-      }
-    }
-    if (!Number.isFinite(bestScore)) return null
-
-    return {
-      offsetMs: best * FRAME_MS,
-      score: bestScore,
-      // Rate selection uses peak scores. Only the chosen rate needs a runner-up.
-      confidence() {
-        const exclusion = 400 / FRAME_MS
-        let second = -Infinity
-        for (let step = first; step <= last; step++) {
-          const value = scores[step - first]
-          if (Math.abs(step - best) > exclusion && value > second) second = value
-        }
-        for (let i = 0; i < bounds.length; i++) {
-          if (bounds[i] <= second) continue
-          const block = first + i * stride
-          for (let step = block + 1; step < Math.min(last, block + stride); step++) {
-            if (Math.abs(step - best) > exclusion) second = Math.max(second, score(step))
-          }
-        }
-        return Number.isFinite(second) ? bestScore - second : 0
-      }
-    }
-  }
-
-  private chooseRate(peaks: (Peak | null)[]): void {
-    this.samplesAtVote = this.totalFrames
-    let best = this.rateIndex
-    for (let i = 0; i < peaks.length; i++) {
-      if ((peaks[i]?.score ?? -Infinity) > (peaks[best]?.score ?? -Infinity)) best = i
-    }
-    const score = peaks[best]?.score ?? -Infinity
-    if (best === this.rateIndex || score < MIN_SCORE
-      || peaks.some((peak, i) => i !== best && peak && score - peak.score < RATE_MARGIN)) {
-      this.rateVotes = 0
-      return
-    }
-    if (best !== this.pendingRate) {
-      this.pendingRate = best
-      this.rateVotes = 0
-    }
-    if (++this.rateVotes >= 2) {
-      this.rateIndex = best
-      this.rateVotes = 0
-    }
-  }
-
-  /** Peak scores barely separate the rates on real speech. Accumulated drift does. */
-  private followDrift(at: number, offset: number): void {
-    const last = this.drift[this.drift.length - 1]
-    if (last && (at < last.at || Math.abs(offset - last.offset) > DRIFT_BREAK_MS)) this.drift = []
-    this.drift.push({ at, offset })
-    if (this.drift.length > MAX_DRIFT_POINTS) this.drift.shift()
-    const { drift } = this
-    if (drift.length < 12 || at - drift[0].at < DRIFT_SPAN_MS) return
-    let meanAt = 0
-    let meanOffset = 0
-    for (const point of drift) {
-      meanAt += (point.at - drift[0].at) / drift.length
-      meanOffset += point.offset / drift.length
-    }
-    let covariance = 0
-    let variance = 0
-    for (const point of drift) {
-      const x = point.at - drift[0].at - meanAt
-      covariance += x * (point.offset - meanOffset)
-      variance += x * x
-    }
-    const measured = 1 + covariance / variance
-    let best = this.rateIndex
-    for (let i = 0; i < RATES.length; i++) {
-      // Leave the current rate only when another is clearly nearer.
-      if (Math.abs(RATES[i] - measured) + 0.0003 < Math.abs(RATES[best] - measured)) best = i
-    }
-    this.rateIndex = best
   }
 }

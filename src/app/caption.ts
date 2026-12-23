@@ -42,13 +42,3 @@ export function formatTime(ms: number): string {
   const two = (n: number) => String(n).padStart(2, '0')
   return `${Math.floor(s / 3600)}:${two(Math.floor(s / 60) % 60)}:${two(s % 60)}`
 }
-
-/** 接受 1:23:45、83:45、83 分钟 */
-export function parseTime(text: string): number | null {
-  const parts = text.trim().split(/[:：.]/)
-  if (!parts.length || parts.length > 3 || parts.some(p => !/^\d{1,3}$/.test(p))) return null
-  const n = parts.map(Number)
-  if (n.length === 1) return n[0]! * 60000
-  if (n.slice(1).some(v => v > 59)) return null
-  return (n.length === 2 ? n[0]! * 60 + n[1]! : n[0]! * 3600 + n[1]! * 60 + n[2]!) * 1000
-}

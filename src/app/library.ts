@@ -1,5 +1,6 @@
-import {files, resources, storage} from 'rapp'
-import {decodeSubtitleBytes, estimateShift, mergeBilingual, parseSubtitles, shiftCues, splitLanguages, toTrack} from '../core/subtitle.ts'
+import {compress, files, resources, storage} from 'rapp'
+import {decodeSubtitleBytes, estimateShift, mergeBilingual, parseSubtitles, shiftCues, splitLanguages, toTrack, type Subtitle} from '../core/subtitle.ts'
+import {decodeSubtitle, unzipSubtitles, type CodePage} from '../core/subtitleFile.ts'
 import {AppError, type Track, type TrackIndex} from '../core/types.ts'
 
 /** partial：翻译到一半，还能接着译；ownZh 同 Track */
@@ -84,34 +85,101 @@ export async function removeTrack(entry: Entry): Promise<void> {
   await files.promises.rm(entry.file, {force: true})
 }
 
-/** note 是导入后要告诉用户的话，没有就是空串 */
-export interface Imported {track: Track; note: string}
+/** note：导入时顺手处理了什么；warning：结果可能不对，要用户留意。没有就是空串 */
+export interface Imported {track: Track; note: string; warning: string}
+type Part = ReturnType<typeof splitLanguages>
 
-function buildTrack(title: string, raws: string[]): Imported {
-  const parts = raws.map(raw => {
-    const cues = parseSubtitles(raw)
-    if (!cues.length) throw new AppError('EMPTY', '这个文件里没有读到字幕')
-    return splitLanguages(cues)
-  })
-  const finish = (zh: Parameters<typeof mergeBilingual>[0], en: Parameters<typeof mergeBilingual>[1], note = '') =>
-    ({track: toTrack({id: `own${Date.now()}`, title}, mergeBilingual(zh, en)), note})
-  // 双语文件自己就配好了对，不用另一份
-  const alone = parts.find(p => p.language === 'both') ?? (parts.length === 1 ? parts[0] : undefined)
-  if (alone) return finish(alone.zh, alone.en)
-  const zh = parts.find(p => p.language === 'zh')?.zh, en = parts.find(p => p.language === 'en')?.en
-  if (!zh || !en) throw new AppError('SAME_LANGUAGE', `两个文件都是${zh ? '中文' : '英文'}，请选一份中文、一份英文`)
-  // 对时靠听英文台词，所以挪中文去就英文
-  const {shiftMs, matched} = estimateShift(zh, en)
-  if (!matched) return finish(zh, en, '两份字幕可能不是同一个版本，中文可能对不准')
-  if (!shiftMs) return finish(zh, en)
-  return finish(shiftCues(zh, shiftMs), en, `中文比英文${shiftMs > 0 ? '早' : '晚'} ${(Math.abs(shiftMs) / 1000).toFixed(1)} 秒，已自动调齐`)
+const loadCodePage = async (name: CodePage) => readAll(await resources.resolvePath(`@codepages/${name}.bin`))
+const inflateRaw = async (data: Uint8Array): Promise<Uint8Array> => compress.decode(data, {format: 'raw', maxOutputBytes: 16 * 1024 * 1024})
+
+/** 原生错误码有时在 error.code，有时在 error.data 的 JSON 里 */
+export function nativeCode(error: unknown): string {
+  const {code, data} = (error ?? {}) as {code?: unknown; data?: unknown}
+  try {
+    const inner = (typeof data === 'string' ? JSON.parse(data) : data) as {code?: unknown} | null | undefined
+    if (typeof inner?.code === 'string') return inner.code
+  } catch { /* data 不是 JSON */ }
+  return typeof code === 'string' ? code : ''
 }
 
-/** 可以一次选中英两个文件。返回 null 表示用户取消。 */
+const TOO_BIG = '文件超过 128 KB。在「文件」里长按它，点「压缩」再选；已经是压缩包的，先解压，只压缩要用的那一份。'
+const PICKER: Record<string, string> = {
+  RESOURCE_LIMIT: TOO_BIG,
+  UNSUPPORTED: '这个版本的 RayNeo AI 不能选文件，请先更新。也可以直接搜片名。',
+  METHOD_NOT_FOUND: '这个版本的 RayNeo AI 不能选文件，请先更新。也可以直接搜片名。',
+}
+
+/** 同类的选了几份：时间接得上就是拆开的上下集，接起来；接不上就是重复，整份留条数最多的一份。双语的两种语言都要接得上，拆开挑会把两个版本拼在一起 */
+function join(parts: Part[], ...sides: ('zh' | 'en')[]): {zh: Subtitle[]; en: Subtitle[]; extra: boolean} {
+  const inOrder = [...parts].sort((a, b) => a[sides[0]!][0]!.start - b[sides[0]!][0]!.start)
+  if (inOrder.every((p, i) => !i || sides.every(s => p[s][0]!.start > inOrder[i - 1]![s].at(-1)!.start))) {
+    return {zh: inOrder.flatMap(p => p.zh), en: inOrder.flatMap(p => p.en), extra: false}
+  }
+  const size = (p: Part) => p.zh.length + p.en.length
+  return {...parts.reduce((a, b) => size(b) > size(a) ? b : a), extra: true}
+}
+
+function buildTrack(title: string, parts: Part[], skipped: string[]): Imported {
+  let warning = ''
+  const notes = skipped.length ? [`「${skipped[0]}」${skipped.length > 1 ? `等 ${skipped.length} 个文件` : ''}里没有读到字幕，已跳过`] : []
+  const finish = (zh: Subtitle[], en: Subtitle[]) => ({track: toTrack({id: `own${Date.now()}`, title}, mergeBilingual(zh, en)), note: notes.join('。'), warning})
+  const of = (language: Part['language']) => parts.filter(p => p.language === language)
+  // 双语文件自己就配好了对，不用另一份
+  const both = join(of('both'), 'zh', 'en')
+  const repeated = (kind: string) => notes.push(`选了几份${kind}，用了最完整的一份`)
+  if (both.zh.length) {
+    if (both.extra) repeated('双语')
+    return finish(both.zh, both.en)
+  }
+  const {zh, extra: moreZh} = join(of('zh'), 'zh'), {en, extra: moreEn} = join(of('en'), 'en')
+  if (moreZh || moreEn) repeated(moreZh ? '中文' : '英文')
+  if (!zh.length || !en.length) return finish(zh, en)
+  // 对时靠听英文台词，所以挪中文去就英文
+  const {shiftMs, matched} = estimateShift(zh, en)
+  if (!matched) warning = '两份字幕可能不是同一个版本，中文可能对不准'
+  else if (shiftMs) notes.push(`中文比英文${shiftMs > 0 ? '早' : '晚'} ${(Math.abs(shiftMs) / 1000).toFixed(1)} 秒，已自动调齐`)
+  return finish(matched && shiftMs ? shiftCues(zh, shiftMs) : zh, en)
+}
+
+/** 可以一次选好几个：中英两份、压缩包、拆开的上下集。返回 null 表示用户取消。 */
 export async function importFromPhone(): Promise<Imported | null> {
-  const picked = await files.importFiles({accept: ['srt', 'vtt'], multiple: true, maxFiles: 2})
+  let picked: Awaited<ReturnType<typeof files.importFiles>>
+  // 不写 accept：.ass、.txt、大写后缀和没后缀的都能选，内容自己认
+  try { picked = await files.importFiles({multiple: true, maxFiles: 8}) } catch (e) {
+    const code = nativeCode(e)
+    if (code === 'CANCELLED') return null
+    throw new AppError(code === 'RESOURCE_LIMIT' ? 'TOO_BIG' : 'PICK_FAILED', PICKER[code] ?? `没能读到这个文件${code ? `（${code}）` : ''}。如果它在 iCloud 里，先在「文件」里点开下载，再选一次。`)
+  }
   if (!picked.length) return null
-  const raws: string[] = []
-  for (const p of picked) raws.push(decodeSubtitleBytes(await readAll(p.path)))
-  return buildTrack(picked[0]!.name.replace(/\.(srt|vtt)$/i, ''), raws)
+  const found: {name: string; bytes: Uint8Array}[] = []
+  const good: {name: string; part: Part}[] = [], skipped: string[] = []
+  let archive = false, refused: AppError | undefined
+  for (const p of picked) {
+    const bytes = await readAll(p.path)
+    // 字幕另存在 tracks/，导入的原件不留
+    await files.promises.rm(p.path, {force: true}).catch(() => undefined)
+    const magic = String.fromCharCode(...bytes.subarray(0, 4))
+    if (magic === 'PK\x03\x04') {
+      try { found.push(...await unzipSubtitles(bytes, inflateRaw)) } catch (e) {
+        if (!(e instanceof AppError)) throw new AppError('ZIP', '这个压缩包打不开。在「文件」里点一下它解压，再重新压缩一次。')
+        // 有密码的先记下，别的文件能用就照用
+        refused = e
+        skipped.push(p.name)
+      }
+    }
+    else if (magic === 'Rar!' || magic.startsWith('7z')) archive = true
+    else found.push({name: p.name, bytes})
+  }
+  for (const {name, bytes} of found) {
+    const cues = parseSubtitles(await decodeSubtitle(bytes, loadCodePage))
+    if (cues.length) good.push({name, part: splitLanguages(cues)})
+    else skipped.push(name.replace(/^.*[\\/]/, ''))
+  }
+  if (!good.length) {
+    if (refused) throw refused
+    throw new AppError('EMPTY', archive ? 'RAR 和 7Z 打不开，请先解压，或换成 ZIP。'
+      : found.length ? '这个文件里没有读到字幕。支持 SRT、VTT、ASS。' : '压缩包里没有字幕文件。')
+  }
+  const title = (picked.length === 1 ? picked[0]!.name : good[0]!.name).replace(/^.*[\\/]/, '').replace(/\.(srt|vtt|ass|ssa|txt|zip)$/i, '')
+  return buildTrack(title, good.map(g => g.part), skipped)
 }

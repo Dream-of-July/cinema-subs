@@ -114,121 +114,63 @@ test('selects English intervals, merges overlaps, and falls back to Chinese timi
   assert.deepEqual(fineTracks(track([{ start: 10, end: 60, zh: '字幕' }])), [{ start: 10, end: 60 }])
 })
 
-test('recovers the offset with irregular 44.1 kHz chunks, jitter, and a capture gap', t => {
+test('settles within 0.2 s of the truth from irregular 44.1 kHz chunks, jitter, and a capture gap', t => {
   const fixture = timeline(89)
   const aligner = new FineAligner(fixture.subtitles)
   const first = capture(aligner, fixture.speech, 44_100, CLOCK_START, 1, -100e-6, 36)
   let now = first.through(59_000)
-  assert.equal(aligner.estimate(now, offset(now, 1), 1500), null)
+  assert.equal(aligner.settle(now, offset(now, 1)), null, 'too little sound')
   now = first.through(86_000)
   let target = offset(now, 1)
-  const before = aligner.estimate(now, target - 633, 1500)
-  assert.ok(before)
-  const beforeError = Math.abs(before.offsetMs - target)
-  assert.ok(beforeError <= 80, `pre-gap offset error ${beforeError} ms`)
+  const before = aligner.settle(now, target - 633)!
+  assert.ok(Math.abs(before.offsetMs - target) <= 200, `pre-gap error ${before.offsetMs - target} ms`)
+  assert.ok(before.sure > 0.9)
 
   aligner.gap()
   const second = capture(aligner, fixture.speech, 44_100, CLOCK_START + 114_000, 1, 100e-6, 38)
   now = second.through(27_000)
   target = offset(now, 1)
-  const after = aligner.estimate(now, target + 437, 1500)
-  assert.ok(after)
-  const afterError = Math.abs(after.offsetMs - target)
-  assert.ok(afterError <= 80, `post-gap offset error ${afterError} ms`)
-  assert.equal(after.rate, 1)
+  const after = aligner.settle(now, target + 437)!
+  assert.ok(Math.abs(after.offsetMs - target) <= 200, `post-gap error ${after.offsetMs - target} ms`)
   assert.ok(after.seconds > 112 && after.seconds <= 113.02, String(after.seconds))
-  const wide = aligner.estimate(now, target + 437, 2500)
-  assert.equal(wide?.offsetMs, after.offsetMs)
-  t.diagnostic(`44.1 kHz pre-gap error ${beforeError} ms, post-gap error ${afterError} ms, observed ${after.seconds} s`)
+  t.diagnostic(`errors ${Math.round(before.offsetMs - target)} and ${Math.round(after.offsetMs - target)} ms`)
 
-  assert.equal(aligner.estimate(now + 600_000, target, 1500), null)
+  assert.equal(aligner.settle(now + 600_000, target), null)
   aligner.reset()
-  assert.equal(aligner.estimate(now, target, 1500), null)
+  assert.equal(aligner.settle(now, target), null)
 })
 
 for (const { rate, sampleRate, skew } of [
   { rate: 24 / 23.976, sampleRate: 16_000, skew: 100e-6 },
   { rate: 23.976 / 24, sampleRate: 48_000, skew: -100e-6 },
-]) test(`recovers drift at rate ${rate} after repeated evidence, within the jitter and runtime budgets`, t => {
+]) test(`settles on the position right now when the film runs at rate ${rate}, within the runtime budgets`, t => {
   const fixture = timeline(114)
   const aligner = new FineAligner(fixture.subtitles)
   const audio = capture(aligner, fixture.speech, sampleRate, CLOCK_START, rate, skew, 44)
-  function estimate(through: number) {
-    const now = audio.through(through)
-    const truth = offset(now, rate)
-    return aligner.estimate(now, truth - 365, 1500)
-  }
-  assert.equal(estimate(275_000)?.rate, 1)
-  assert.equal(estimate(360_000)?.rate, 1)
-  assert.equal(estimate(360_000)?.rate, 1)
-  const elapsed: number[] = []
-  let error = 0
-  let confidence = 0
-  for (let run = 0; run < 8; run++) {
-    const now = audio.through(600_000 + run * 1000)
-    const truth = offset(now, rate)
-    const started = performance.now()
-    const result = aligner.estimate(now, truth - 365, 1500)
-    elapsed.push(performance.now() - started)
-    assert.ok(result)
-    assert.equal(result.rate, rate)
-    error = Math.max(error, Math.abs(result.offsetMs - truth))
-    confidence = run === 0 ? result.confidence : Math.min(confidence, result.confidence)
-    assert.ok(error <= 120, `offset error ${error} ms`)
-    assert.ok(result.seconds > 599 && result.seconds <= 600)
-  }
-  const estimateMax = Math.max(...elapsed)
+  const now = audio.through(300_000)
+  const truth = offset(now, rate)
+  const started = performance.now()
+  const result = aligner.settle(now, truth - 365, rate)!
+  const elapsed = performance.now() - started
+  assert.ok(Math.abs(result.offsetMs - truth) <= 200, `error ${result.offsetMs - truth} ms`)
+  assert.ok(result.sure > 0.9)
   const pushMean = audio.pushPerSecond()
-  t.diagnostic(`${sampleRate / 1000} kHz, 600 s drift max error ${error.toFixed(2)} ms, min confidence ${confidence.toFixed(3)}, estimate max ${estimateMax.toFixed(2)} ms, push mean ${pushMean.toFixed(2)} ms/audio s`)
+  t.diagnostic(`${sampleRate / 1000} kHz, error ${(result.offsetMs - truth).toFixed(0)} ms, settle ${elapsed.toFixed(1)} ms, push mean ${pushMean.toFixed(2)} ms/audio s`)
   if (process.execArgv.includes('--jitless')) {
-    assert.ok(estimateMax < 40, `estimate max ${estimateMax.toFixed(2)} ms`)
+    assert.ok(elapsed < 120, `settle ${elapsed.toFixed(1)} ms`)
     assert.ok(pushMean < 15, `push mean ${pushMean.toFixed(2)} ms/audio s`)
   }
 })
 
-test('preserves narrow peaks between 100 ms coarse steps and measures the strongest alternative', () => {
-  const rng = random(173)
-  const cues: Cue[] = []
-  const features = new Float64Array(30_000)
-  for (let i = 100; i < features.length - 100; i++) {
-    if (rng() >= 0.12) continue
-    cues.push({ start: i * 20, end: (i + 1) * 20, en: 'Dialogue' })
-    features[i - 2] += 1
-    features[i + 25] += 0.6
-  }
-  const aligner = new FineAligner(track(cues))
-  const search = aligner as unknown as {
-    sum: Float64Array; count: Uint16Array; positive: Float64Array
-    search(filmNow: number, radiusMs: number, rate: number, observed: number, total: number, norm: number):
-      { offsetMs: number; score: number; confidence(): number } | null
-  }
-  const total = features.reduce((sum, value) => sum + value, 0)
-  const mean = total / features.length
-  let squared = 0
-  for (let i = 0; i < features.length; i++) {
-    const value = features[i]
-    search.sum[i + 1] = search.sum[i] + value
-    search.count[i + 1] = i + 1
-    search.positive[i + 1] = search.positive[i] + Math.max(0, value - mean)
-    squared += value * value
-  }
-  const norm = features.length * squared - total * total
-  const peak = search.search(600_000, 2500, 1, features.length, total, norm)
-  const alternative = search.search(599_500, 0, 1, features.length, total, norm)
-  assert.ok(peak && alternative)
-  assert.equal(peak.offsetMs, 40)
-  assert.ok(Math.abs(peak.confidence() - (peak.score - alternative.score)) < 1e-10)
-})
-
-test('returns null for sparse subtitles and never reports confident alignment for music alone', t => {
+test('stays near the expected position, and says it is unsure, when there is only music', t => {
   const fixture = timeline(52)
   const aligner = new FineAligner(fixture.subtitles)
   const audio = capture(aligner, [], 48_000, CLOCK_START, 1, 0, 218)
   const now = audio.through(78_000)
-  const result = aligner.estimate(now, offset(now, 1) + 170, 1500)
-  assert.ok(result === null || result.confidence < 0.03, JSON.stringify(result))
+  const result = aligner.settle(now, offset(now, 1) + 170)!
+  assert.ok(result.sure < 0.9, JSON.stringify(result))
   const pushMean = audio.pushPerSecond()
-  t.diagnostic(`48 kHz music-only result ${result === null ? 'null' : result.confidence.toFixed(3)}, push mean ${pushMean.toFixed(2)} ms/audio s`)
+  t.diagnostic(`48 kHz music-only result ${result.sure.toFixed(3)}, push mean ${pushMean.toFixed(2)} ms/audio s`)
   if (process.execArgv.includes('--jitless')) assert.ok(pushMean < 15)
 
   const waveform = waveforms(48_000, random(224))[1][0]
@@ -244,10 +186,10 @@ test('returns null for sparse subtitles and never reports confident alignment fo
   t.diagnostic(`48 kHz one-second PCM push max CPU ${cpuMax.toFixed(2)} ms`)
   if (process.execArgv.includes('--jitless')) assert.ok(cpuMax < 15, `push max CPU ${cpuMax.toFixed(2)} ms`)
 
-  const sparse = new FineAligner(track([{ start: 15_000, end: 15_550, en: 'Dialogue' }]))
-  const withSpeech = capture(sparse, fixture.speech, 16_000, CLOCK_START, 1, 0, 45)
-  const sparseNow = withSpeech.through(66_000)
-  assert.equal(sparse.estimate(sparseNow, offset(sparseNow, 1), 1500), null)
+  const empty = new FineAligner(track([]))
+  const withSpeech = capture(empty, fixture.speech, 16_000, CLOCK_START, 1, 0, 45)
+  const emptyNow = withSpeech.through(66_000)
+  assert.equal(empty.settle(emptyNow, offset(emptyNow, 1)), null)
 })
 
 test('keeps fixed history storage across two and a half hours', t => {

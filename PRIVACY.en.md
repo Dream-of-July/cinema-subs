@@ -12,7 +12,7 @@ This Notice applies to personal data processed by us in connection with the Serv
 
 We process personal data for the purposes described below.
 
-1. To work out where the film is and keep the subtitles in time, we collect and process **ambient sound, which may include your voice and the voices of people nearby (used only for recognition at that moment and never saved by the app)** obtained from the microphone on the glasses or phone, only after you start alignment and during the periodic checks that follow. The applicable legal basis, where required, is your consent.
+1. To work out where the film is and keep the subtitles in time, we collect and process **ambient sound, which may include your voice and the voices of people nearby (used only for recognition at that moment and never saved by the app)** obtained from the microphone on the glasses or phone, opened when you calibrate, start or resume a film, pick a line or test the microphone, and switched off once calibration is done. The applicable legal basis, where required, is your consent.
 
 2. To search for subtitles, we collect and process the film title and year obtained from what you type. The applicable legal basis, where required, is providing the service you ask for.
 
@@ -42,7 +42,7 @@ We may share personal data with third parties, including service providers, SDK 
 
 - Recipient: RayNeo AI App (only if you choose the built-in recognition)
 
-- Personal Data Shared: ambient sound during alignment and checks
+- Personal Data Shared: ambient sound during calibration
 
 - Purpose: recognising dialogue
 
@@ -52,7 +52,7 @@ We may share personal data with third parties, including service providers, SDK 
 
 - Recipient: OpenAI (only if you choose OpenAI for recognition or translation and enter your own key)
 
-- Personal Data Shared: ambient sound during alignment and checks; the film title; names that appear in the subtitles; the English subtitles when translating
+- Personal Data Shared: ambient sound during calibration; the film title; names that appear in the subtitles; the English subtitles when translating
 
 - Purpose: recognising dialogue and translating subtitles
 

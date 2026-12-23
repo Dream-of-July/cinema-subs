@@ -39,7 +39,7 @@ let filmAt = Number(from) * 1000, moving = true
 const log = []  // 每 100ms 的影片位置，用来还原某段录音里的台词
 globalThis.__words = (a, b) => { const i = log.findIndex(p => p[0] >= a + 300), j = log.findLastIndex(p => p[0] <= b); return i < 0 || j <= i ? '' : words.filter(w => w.at > log[i][1] && w.at <= log[j][1]).map(w => w.x).join(' ') }
 // HINT=秒：先手动填一个差这么多秒的时间
-if (process.env.HINT) { app.phone.jump.set(new Date(filmAt + Number(process.env.HINT) * 1000).toISOString().slice(11, 19)); app.jump() } else app.syncByEar()
+if (process.env.HINT) { app.seekTo(filmAt + Number(process.env.HINT) * 1000) } else app.calibrate()
 await flush()
 if (process.env.TRACE) {
   const refine = app.refine.bind(app)
@@ -75,7 +75,7 @@ while (steps < total && filmAt < track.durationMs - 5000) {
   if (action === 'pause' && steps === mid) { moving = false; app.toggle() }
   if (action === 'pause' && steps === mid + 1200) { moving = true; app.toggle(); changed = t }
   // 影片往后跳 10 分钟，用户手动填了一个差 2 秒的时间
-  if (action === 'jump' && steps === mid) { filmAt += 600_000; app.phone.jump.set(new Date(filmAt + 2000).toISOString().slice(11, 19)); app.jump(); changed = t }
+  if (action === 'jump' && steps === mid) { filmAt += 600_000; app.seekTo(filmAt + 2000); changed = t }
   // 影片突然多出或少了一段，应用并不知情
   if (action.startsWith('cut') && steps === mid) { filmAt += 30_000; changed = t }
   if (globalThis.__listening()) {

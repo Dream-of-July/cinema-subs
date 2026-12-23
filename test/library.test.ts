@@ -1,9 +1,11 @@
 import test, { beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
+import { readFileSync } from 'node:fs'
+import { deflateRawSync, inflateRawSync } from 'node:zlib'
 
 /** Stands in for the phone runtime: 'rapp' only exists inside the app. */
-const phone = { disk: new Map<string, Uint8Array>(), stored: null as unknown, picked: [] as string[], log: [] as string[] }
+const phone = { disk: new Map<string, Uint8Array>(), stored: null as unknown, picked: [] as string[], log: [] as string[], refuse: null as unknown }
 const missing = () => Object.assign(new Error('missing'), { code: 'ENOENT' })
 Object.assign(globalThis, { rappStub: {
   storage: {
@@ -11,8 +13,12 @@ Object.assign(globalThis, { rappStub: {
     set: async (_key: string, value: unknown) => { phone.log.push('set'); phone.stored = structuredClone(value) },
   },
   resources: { resolvePath: async (path: string) => path },
+  compress: { decode: async (data: Uint8Array, options: { format: string }) => { assert.equal(options.format, 'raw'); return inflateRawSync(data) } },
   files: {
-    importFiles: async () => phone.picked.map(name => ({ name, path: name })),
+    importFiles: async () => {
+      if (phone.refuse) throw phone.refuse
+      return phone.picked.map(name => ({ name, path: name }))
+    },
     async *createReadStream(path: string) {
       const bytes = phone.disk.get(path)
       if (!bytes) throw missing()
@@ -31,9 +37,10 @@ Object.assign(globalThis, { rappStub: {
   },
 } })
 registerHooks({ resolve: (specifier, context, next) => specifier === 'rapp'
-  ? { url: 'data:text/javascript,export const {files,resources,storage}=globalThis.rappStub', shortCircuit: true }
+  ? { url: 'data:text/javascript,export const {compress,files,resources,storage}=globalThis.rappStub', shortCircuit: true }
   : next(specifier, context) })
 const { importFromPhone, listEntries, loadTrack, removeTrack, saveTrack } = await import('../src/app/library.ts')
+const { cinemaSpeed } = await import('../src/core/subtitle.ts')
 
 const INDEX = '@tracks/index.json'
 const put = (path: string, text: string) => { phone.disk.set(path, new TextEncoder().encode(text)) }
@@ -49,7 +56,8 @@ const pick = (...contents: string[]) => {
 
 beforeEach(() => {
   phone.disk.clear()
-  Object.assign(phone, { stored: null, picked: [], log: [] })
+  Object.assign(phone, { stored: null, picked: [], log: [], refuse: null })
+  for (const name of ['gb18030', 'big5']) phone.disk.set(`@codepages/${name}.bin`, new Uint8Array(readFileSync(new URL(`../res/codepages/${name}.bin`, import.meta.url))))
   put(INDEX, JSON.stringify({ tracks: [] }))
 })
 
@@ -119,11 +127,123 @@ test('imports one file of either language, a bilingual file, or a bilingual file
   }
 })
 
-test('rejects two files in the same language', async () => {
-  pick(srt(['晚安']), srt(['早安']))
-  await assert.rejects(importFromPhone(), { code: 'SAME_LANGUAGE', message: '两个文件都是中文，请选一份中文、一份英文' })
-  pick(srt(['Good night']), srt(['Good morning']))
-  await assert.rejects(importFromPhone(), { code: 'SAME_LANGUAGE', message: '两个文件都是英文，请选一份中文、一份英文' })
+test('two files in one language are joined when they follow each other, otherwise the fuller one is used', async () => {
+  pick(srt(['晚安', '再见'], i => i * 3000), srt(['早安'], () => 60_000))
+  const joined = (await importFromPhone())!
+  assert.deepEqual(joined.track.cues.map(cue => cue.zh), ['晚安', '再见', '早安'])
+  assert.equal(joined.note, '')
+  pick(srt(['Good night']), srt(['Good night', 'See you', 'Mind the step']))
+  const fuller = (await importFromPhone())!
+  assert.equal(fuller.track.cues.length, 3)
+  assert.equal(fuller.note, '选了几份英文，用了最完整的一份')
+})
+
+test('bilingual files are used whole, and joined only when both languages follow on', async () => {
+  const cut = (count: number, tag: string, from = 0) => srt(Array.from({ length: count }, (_, i) => `自造${tag}${i}\nMade up ${tag}${i}`), i => from + i * 3000)
+  const uneven = srt(['自造乙0\nMade up B0', '自造乙1\nMade up B1', '自造乙2\nMade up B2', 'Only English B3', 'Only English B4', 'Only English B5'], i => i * 3000 + 700)
+  pick(cut(5, 'A'), uneven)
+  const { track, note } = (await importFromPhone())!
+  assert.deepEqual(track.cues.map(cue => [cue.zh, cue.en]), Array.from({ length: 5 }, (_, i) => [`自造A${i}`, `Made up A${i}`]))
+  assert.equal(note, '选了几份双语，用了最完整的一份')
+  pick(cut(3, 'B', 60_000), cut(2, 'A'))
+  const joined = (await importFromPhone())!
+  assert.deepEqual(joined.track.cues.map(cue => [cue.zh, cue.en]), ['A0', 'A1', 'B0', 'B1', 'B2'].map(n => [`自造${n}`, `Made up ${n}`]))
+  assert.equal(joined.note, '')
+})
+
+test('a Chinese file timed by hand next to an English one still runs at the speed of the cinema', async () => {
+  const frames = (i: number) => Math.round((240 + i * 97 + i * i % 7) * 1001 / 24)
+  const zh = Array.from({ length: 200 }, (_, i) => `自造第${i}句`), en = zh.map((_, i) => `Made up line ${i}`)
+  pick(srt(zh, i => frames(i) + 20 + i * 7919 % 211), srt(en, frames))
+  const { track } = (await importFromPhone())!
+  assert.equal(cinemaSpeed(track.cues), 1)
+  assert.equal(cinemaSpeed(await loadTrack(await saveTrack(track))), 1.001)
+})
+
+/** Encodes text the way Chinese subtitle groups still do, with the table the app ships. */
+function legacy(text: string, name: 'gb18030' | 'big5'): Uint8Array {
+  const decoder = new TextDecoder(name), codes = new Map<string, number[]>()
+  for (let lead = 0x81; lead < 0xff; lead++) for (let trail = 0x40; trail < 0xff; trail++) codes.set(decoder.decode(Uint8Array.of(lead, trail)), [lead, trail])
+  return Uint8Array.from([...text].flatMap(char => char < '\x80' ? [char.charCodeAt(0)] : codes.get(char)!))
+}
+/** One stored or deflated entry per file, as the Files app writes them. */
+function zip(entries: [name: string, data: Uint8Array, flags?: number, method?: number][]): Uint8Array {
+  const local: Buffer[] = [], central: Buffer[] = []
+  let at = 0
+  for (const [name, data, flags = 0, method = 8] of entries) {
+    const packed = deflateRawSync(data), head = Buffer.alloc(30), entry = Buffer.alloc(46), title = Buffer.from(name)
+    head.writeUInt32LE(0x04034b50, 0); head.writeUInt16LE(method, 8); head.writeUInt32LE(packed.length, 18); head.writeUInt32LE(data.length, 22); head.writeUInt16LE(title.length, 26)
+    entry.writeUInt32LE(0x02014b50, 0); entry.writeUInt16LE(flags, 8); entry.writeUInt16LE(method, 10); entry.writeUInt32LE(packed.length, 20); entry.writeUInt32LE(data.length, 24); entry.writeUInt16LE(title.length, 28); entry.writeUInt32LE(at, 42)
+    local.push(head, title, packed); central.push(entry, title); at += 30 + title.length + packed.length
+  }
+  const end = Buffer.alloc(22), directory = Buffer.concat(central)
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(entries.length, 8); end.writeUInt16LE(entries.length, 10); end.writeUInt32LE(directory.length, 12); end.writeUInt32LE(at, 16)
+  return new Uint8Array(Buffer.concat([...local, directory, end]))
+}
+const choose = (...items: [string, Uint8Array][]) => { phone.picked = items.map(([name]) => name); for (const [name, bytes] of items) phone.disk.set(name, bytes) }
+
+test('imports the encodings Chinese subtitles really come in', async () => {
+  const text = srt(['你在这里做什么？\nWhat are you doing here?', '我们没有时间了。\nWe are out of time.'])
+  const traditional = srt(['你在這裡做什麼？\nWhat are you doing here?', '我們沒有時間了。\nWe are out of time.'])
+  const wide = (bom: boolean) => new Uint8Array(Buffer.concat([Buffer.from(bom ? [0xff, 0xfe] : []), Buffer.from(text, 'utf16le')]))
+  for (const [name, bytes, first] of [
+    ['gbk', legacy(text, 'gb18030'), '你在这里做什么？'], ['big5', legacy(traditional, 'big5'), '你在這裡做什麼？'],
+    ['utf-16 bom', wide(true), '你在这里做什么？'], ['utf-16', wide(false), '你在这里做什么？'],
+  ] as [string, Uint8Array, string][]) {
+    choose(['film.srt', bytes])
+    const { track } = (await importFromPhone())!
+    assert.deepEqual([track.cues.length, track.cues[0]!.zh, track.cues[0]!.en], [2, first, 'What are you doing here?'], name)
+  }
+})
+
+test('imports ASS, and a zip made in the Files app', async () => {
+  const ass = `[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:02.50,Default,,0,0,0,,{\\an8}等一下，别走\\N{\\fs12}Wait, don't go
+Dialogue: 0,0:00:04.00,0:00:05.00,Default,,0,0,0,,{\\p1}m 0 0 l 10 10{\\p0}`
+  const bytes = new TextEncoder().encode(ass)
+  choose(['film.ass', bytes])
+  const cue = { start: 1000, end: 2500, zh: '等一下，别走', en: "Wait, don't go" }
+  assert.deepEqual((await importFromPhone())!.track.cues, [cue])
+  assert.equal(phone.disk.has('film.ass'), false, 'the picked copy is not kept')
+  choose(['Harbour.zip', zip([['__MACOSX/._film.ass', Uint8Array.of(1)], ['subs/film.ass', bytes], ['readme.nfo', bytes]])])
+  const { track } = (await importFromPhone())!
+  assert.deepEqual(track.cues, [cue])
+  assert.equal(track.title, 'Harbour')
+  choose(['broken.zip', zip([['film.srt', bytes]]).fill(255, 40, 60)])
+  await assert.rejects(importFromPhone(), { code: 'ZIP' })
+})
+
+test('a zip that cannot be read says why, unless something else in it can', async () => {
+  const bytes = new TextEncoder().encode(srt(['Good night']))
+  for (const [flags, method, message] of [[1, 8, /有密码/], [1, 99, /有密码/], [0, 12, /打不开/]] as const) {
+    choose(['locked.zip', zip([['readme.nfo', bytes], ['film.srt', bytes, flags, method]])])
+    await assert.rejects(importFromPhone(), { code: 'ZIP', message })
+    choose(['mixed.zip', zip([['film.srt', bytes, flags, method], ['other.srt', bytes]])])
+    assert.equal((await importFromPhone())!.track.cues.length, 1)
+    choose(['locked.zip', zip([['film.srt', bytes, flags, method]])], ['film.srt', bytes])
+    const { track, note } = (await importFromPhone())!
+    assert.equal(track.cues.length, 1)
+    assert.match(note, /locked\.zip/)
+  }
+  choose(['empty.zip', zip([['readme.nfo', bytes, 1]])])
+  await assert.rejects(importFromPhone(), { code: 'EMPTY' })
+})
+
+test('one unreadable file does not spoil the others, and errors say what to do', async () => {
+  choose(['notes.txt', new TextEncoder().encode('no timings here')], ['film.srt', new TextEncoder().encode(srt(['Good night']))])
+  const { track, note } = (await importFromPhone())!
+  assert.equal(track.cues.length, 1)
+  assert.match(note, /notes\.txt/)
+  choose(['notes.txt', new TextEncoder().encode('no timings here')])
+  await assert.rejects(importFromPhone(), { code: 'EMPTY' })
+  phone.refuse = { code: 'RESOURCE_LIMIT' }
+  await assert.rejects(importFromPhone(), { code: 'TOO_BIG', message: /压缩.*已经是压缩包的，先解压/ })
+  phone.refuse = { code: 'BRIDGE_ERROR', data: '{"code":"RESOURCE_LIMIT"}' }
+  await assert.rejects(importFromPhone(), { code: 'TOO_BIG' })
+  phone.refuse = { code: 'HOST_ERROR' }
+  await assert.rejects(importFromPhone(), { code: 'PICK_FAILED', message: /HOST_ERROR/ })
+  phone.refuse = { code: 'CANCELLED' }
+  assert.equal(await importFromPhone(), null)
 })
 
 test('moves Chinese onto the English timeline and says so, or warns when the versions differ', async () => {
@@ -147,5 +267,5 @@ test('moves Chinese onto the English timeline and says so, or warns when the ver
     assert.deepEqual(track.cues.map(cue => [cue.start, cue.zh, cue.en]), zh.map((text, i) => [at(i), text, en[i]]))
   }
   pick(srt(en, at), srt(zh, irregular(8)))
-  assert.equal((await importFromPhone())!.note, '两份字幕可能不是同一个版本，中文可能对不准')
+  assert.equal((await importFromPhone())!.warning, '两份字幕可能不是同一个版本，中文可能对不准')
 })

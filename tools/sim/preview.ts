@@ -26,5 +26,9 @@ G.__dirty = () => { if (!queued) { queued = true; rt(paint, 16) } }
 G.__scene = (s: any, on: string) => { scenes[on] = s; s.onCreate(); if (on === 'phone') s.onResize({width: 390, height: 760}); G.__scenes = scenes; G.__dirty() }
 document.getElementById('bar')!.onclick = () => G.__back?.()
 const {main} = await import('../../src/main.ts')
+// 走查时要能直接摆出某个状态
+const {CinemaApp} = await import('../../src/app/cinema.ts')
+const init = CinemaApp.prototype.init
+CinemaApp.prototype.init = function () { G.__app = this; return init.call(this) }
 await main([])
 export {}
