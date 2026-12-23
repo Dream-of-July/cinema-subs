@@ -1,0 +1,18 @@
+{
+  "packageName": "com.qiyue.cinemasubs",
+  "developerName": "Dream-of-July",
+  "zh": {
+    "appName": "影院字幕",
+    "categoryName": "日常生活",
+    "introduction": "看英文电影时，听几句台词，把中文字幕对上正片，显示在眼镜里。",
+    "detailIntroduction": "在电影院看英文片，没有中文字幕时用。\n\n进场前搜英文片名，或导入自己的 SRT、VTT 字幕。正片有人开口后点「自动对轨」，应用听几句台词，认出影片放到哪里，中文就出现在眼镜里。之后隔几分钟再听一小段，偏了会自己改回来。\n\n· 自动对不上时，从列表里点刚听到的那句。\n· 没有中文，或中文是逐行机翻的，可以用自己的 Claude、OpenAI 或 DeepSeek 账户整部重译。\n· 影院模式把手机屏幕变黑。\n· 字号、高度、行数、英文原句都能调；在眼镜上转旋钮，可以把字幕提前或推后。\n\n用之前要知道：\n· 应用不带任何影片字幕。搜索结果来自第三方网站 SubtitleCat，版权归原权利人，仅供个人观影参考。\n· 想几秒对上，要填自己的 OpenAI 密钥，费用记在你的账户上。这时麦克风听到的声音会实时传给 OpenAI 识别。不填也能用，通常要 2–5 分钟。\n· 看片时手机要亮屏、不能锁屏，并和眼镜保持连接。\n· 只匹配现成的字幕，不做实时翻译。不录像，不保存录音。\n· 界面为简体中文。",
+    "story": "影院里只有英文，我又想看懂。就做了它：听几句台词，中文就跟上。"
+  },
+  "en": {
+    "appName": "Cinema Subs",
+    "categoryName": "Daily Life",
+    "introduction": "Chinese subtitles in your glasses for English films.",
+    "detailIntroduction": "For watching English-language films at the cinema when there are no Chinese subtitles. The interface is in Simplified Chinese only.\n\nBefore the film, search for its English title or import your own SRT or VTT file. Once someone speaks, tap the auto-align button. The app listens to a few lines, works out where the film is, and shows the Chinese in your glasses. It listens again every few minutes and corrects any drift.\n\n· If it can't find the place, pick the line you just heard from a list.\n· If there is no Chinese, or it was machine-translated line by line, retranslate the whole film with your own Claude, OpenAI or DeepSeek account.\n· Cinema mode turns the phone screen black.\n· Change the size, height and number of lines, or show the English underneath. Turn the control on the glasses to nudge the timing.\n\nBefore you start:\n· The app contains no film subtitles. Search results come from SubtitleCat, a third-party site. Rights stay with their owners; for personal viewing only.\n· Matching within seconds needs your own OpenAI key, billed to your account. Sound from the microphone is then streamed to OpenAI for recognition. Without a key, matching usually takes 2 to 5 minutes.\n· Keep the phone awake, unlocked and connected to the glasses.\n· It matches existing subtitles and does not translate live. It does not record video or keep audio.",
+    "story": "The cinema had no Chinese subtitles, so I made it."
+  }
+}

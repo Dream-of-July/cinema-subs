@@ -1,0 +1,113 @@
+{
+  "appName": "影院字幕",
+  "appNameEn": "Cinema Subs",
+  "developerName": "Dream-of-July",
+  "developerNameEn": "Dream-of-July",
+  "packageName": "com.qiyue.cinemasubs",
+  "contact": "https://github.com/Dream-of-July/cinema-subs/issues",
+  "updateDate": "2026-12-23",
+  "collectsPersonalInfo": true,
+  "collections": [
+    {
+      "purpose": "判断影片放到哪里，让字幕和声音对上",
+      "purposeEn": "work out where the film is and keep the subtitles in time",
+      "method": "眼镜或手机的麦克风（只在您点了自动对轨之后，以及对上后的定期核对期间）",
+      "sourceEn": "the microphone on the glasses or phone, only after you start alignment and during the periodic checks that follow",
+      "dataTypes": "环境声音，其中可能包含您和周围人的说话声。声音只用于当时的识别，应用不保存录音",
+      "dataTypesEn": "ambient sound, which may include your voice and the voices of people nearby (used only for recognition at that moment and never saved by the app)",
+      "legalBasisEn": "your consent",
+      "sensitive": true
+    },
+    {
+      "purpose": "搜索字幕",
+      "purposeEn": "search for subtitles",
+      "method": "您输入的内容",
+      "sourceEn": "what you type",
+      "dataTypes": "片名和年份",
+      "dataTypesEn": "the film title and year",
+      "legalBasisEn": "providing the service you ask for"
+    },
+    {
+      "purpose": "连接您自己开通的识别和翻译服务",
+      "purposeEn": "connect to the recognition and translation services you have signed up for",
+      "method": "您填写的内容",
+      "sourceEn": "what you enter",
+      "dataTypes": "服务密钥。密钥只保存在您手机的应用数据里，只发送给对应的服务",
+      "dataTypesEn": "your service keys (kept in the app's data on your phone and sent only to the service they belong to)",
+      "legalBasisEn": "providing the service you ask for",
+      "sensitive": true
+    }
+  ],
+  "retentionRule": "开发者没有服务器，不保存您的任何信息。密钥、字幕、放映进度和设置只在您的手机里，您可以在应用内删除影片和清空密钥，卸载应用后全部删除。第三方服务收到的内容按各自的隐私政策保存",
+  "retentionRuleEn": "the developer runs no server and keeps none of your data. Keys, subtitles, viewing position and settings stay on your phone; you can delete films and clear keys in the app, and uninstalling removes everything. Third-party services keep what they receive under their own policies",
+  "sharings": [
+    {
+      "name": "雷鸟 RayNeo AI App（仅当您选择「雷鸟自带」识别）",
+      "nameEn": "RayNeo AI App (only if you choose the built-in recognition)",
+      "contact": "见其隐私政策",
+      "dataTypes": "对轨和核对时的环境声音",
+      "dataTypesEn": "ambient sound during alignment and checks",
+      "purpose": "识别台词",
+      "purposeEn": "recognising dialogue",
+      "method": "由雷鸟平台的语音识别能力处理",
+      "serviceEn": "RayNeo speech recognition",
+      "privacyUrl": ""
+    },
+    {
+      "name": "OpenAI（仅当您选择 OpenAI 识别或翻译并填写自己的密钥）",
+      "nameEn": "OpenAI (only if you choose OpenAI for recognition or translation and enter your own key)",
+      "contact": "见其隐私政策",
+      "dataTypes": "对轨和核对时的环境声音；片名；字幕中的人名地名；翻译时的英文字幕",
+      "dataTypesEn": "ambient sound during alignment and checks; the film title; names that appear in the subtitles; the English subtitles when translating",
+      "purpose": "识别台词、翻译字幕",
+      "purposeEn": "recognising dialogue and translating subtitles",
+      "method": "加密传输，实时处理",
+      "serviceEn": "OpenAI API",
+      "privacyUrl": "https://openai.com/policies/privacy-policy/"
+    },
+    {
+      "name": "Anthropic（仅当您选择 Claude 翻译并填写自己的密钥）",
+      "nameEn": "Anthropic (only if you choose Claude for translation and enter your own key)",
+      "contact": "见其隐私政策",
+      "dataTypes": "片名、英文字幕",
+      "dataTypesEn": "the film title and the English subtitles",
+      "purpose": "翻译字幕",
+      "purposeEn": "translating subtitles",
+      "method": "加密传输",
+      "serviceEn": "Claude API",
+      "privacyUrl": "https://www.anthropic.com/legal/privacy"
+    },
+    {
+      "name": "DeepSeek（仅当您选择 DeepSeek 翻译并填写自己的密钥）",
+      "nameEn": "DeepSeek (only if you choose DeepSeek for translation and enter your own key)",
+      "contact": "见其隐私政策",
+      "dataTypes": "片名、英文字幕",
+      "dataTypesEn": "the film title and the English subtitles",
+      "purpose": "翻译字幕",
+      "purposeEn": "translating subtitles",
+      "method": "加密传输",
+      "serviceEn": "DeepSeek API",
+      "privacyUrl": "https://cdn.deepseek.com/policies/en-US/deepseek-privacy-policy.html"
+    },
+    {
+      "name": "SubtitleCat（仅当您搜索字幕）",
+      "nameEn": "SubtitleCat (only when you search for subtitles)",
+      "contact": "见 www.subtitlecat.com",
+      "dataTypes": "片名、年份，以及访问网站时必然会有的网络地址",
+      "dataTypesEn": "the film title and year, and the IP address that any website visit reveals",
+      "purpose": "搜索和下载字幕",
+      "purposeEn": "searching for and downloading subtitles",
+      "method": "加密传输",
+      "serviceEn": "www.subtitlecat.com",
+      "privacyUrl": ""
+    }
+  ],
+  "sdks": [],
+  "storageRegionEn": "the app's data on your own phone",
+  "internationalTransfer": {
+    "regions": "the countries where the services you choose operate, including the United States (OpenAI, Anthropic) and China (DeepSeek)",
+    "purposes": "recognising dialogue, translating subtitles and searching for subtitles",
+    "safeguards": "encrypted connections"
+  },
+  "minorsNote": "本服务不面向未满 14 周岁的未成年人，也不会有意收集其个人信息。"
+}

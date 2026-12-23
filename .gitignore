@@ -1,0 +1,14 @@
+node_modules/
+build/
+.rapp/
+.DS_Store
+res/tracks/*.json
+!res/tracks/index.json
+*.srt
+*.sup
+*.wav
+.env*
+.sim/
+.claude/
+export/
+developer-public.spki.der

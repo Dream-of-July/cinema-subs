@@ -1,0 +1,56 @@
+import {storage} from 'rapp'
+
+export type Provider = 'anthropic' | 'openai' | 'deepseek'
+export interface Settings {
+  fontSize: number
+  height: number
+  lines: number
+  showEnglish: boolean
+  /** 优先用哪个，用不了会自动换另一个 */
+  mic: 'phone' | 'glasses'
+  version: number
+  engine: 'host' | 'cloud'
+  provider: Provider
+  /** 每家翻译服务各存一份，换来换去不用重新粘贴 */
+  keys: Record<Provider, string>
+  models: Record<Provider, string>
+  /** 云端识别固定走 OpenAI，可与翻译用不同的密钥 */
+  speechKey: string
+  /** 手机到眼镜的显示延迟等固定偏差，手动微调后自动记住 */
+  trimMs: number
+  /** 看过影院模式的说明了 */
+  darkTold: boolean
+}
+
+export const PROVIDERS = {
+  anthropic: {label: 'Claude', baseUrl: 'https://api.anthropic.com', protocol: 'anthropic', model: 'claude-sonnet-5-6'},
+  openai: {label: 'OpenAI', baseUrl: 'https://api.openai.com', protocol: 'openai', model: 'gpt-6.1-terra'},
+  deepseek: {label: 'DeepSeek', baseUrl: 'https://api.deepseek.com', protocol: 'openai', model: 'deepseek-chat'},
+} as const
+
+const NO_KEYS = {anthropic: '', openai: '', deepseek: ''}
+const MODELS = {anthropic: PROVIDERS.anthropic.model, openai: PROVIDERS.openai.model, deepseek: PROVIDERS.deepseek.model}
+
+export const DEFAULTS: Settings = {
+  fontSize: 28, height: 15, lines: 2, showEnglish: false, mic: 'glasses', version: 3, engine: 'host',
+  provider: 'anthropic', keys: NO_KEYS, models: MODELS, speechKey: '', trimMs: 0, darkTold: false,
+}
+
+/** 旧版只存一份密钥和模型名，挂到当时选的那家名下 */
+export function upgrade(saved: Partial<Settings> & {apiKey?: string; model?: string}): Settings {
+  const {apiKey, model, ...rest} = saved
+  const provider = rest.provider ?? DEFAULTS.provider
+  return {
+    ...DEFAULTS, ...rest,
+    keys: {...NO_KEYS, ...(apiKey ? {[provider]: apiKey} : {}), ...rest.keys},
+    models: {...MODELS, ...(model ? {[provider]: model} : {}), ...rest.models},
+    // 第一版默认手机麦克风，而 iPhone 上宿主不提供它
+    mic: (rest.version ?? 1) < 2 ? DEFAULTS.mic : rest.mic ?? DEFAULTS.mic, version: DEFAULTS.version,
+  }
+}
+
+export async function loadSettings(): Promise<Settings> {
+  const saved = (await storage.get('settings')) as Partial<Settings> | null
+  return upgrade(saved && typeof saved === 'object' ? saved : {})
+}
+export const saveSettings = (s: Settings): Promise<void> => storage.set('settings', {...s})
