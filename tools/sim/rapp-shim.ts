@@ -39,6 +39,7 @@ export const files = {
     rename: async (a: string, b: string) => { disk.set(b, disk.get(a)!); disk.delete(a) },
   },
 }
+export const imageLoader = {load: (source: string) => ({result: G.__image ? G.__image(source) : Promise.reject(new Error('sim')), dispose() {}})}
 export const compress = {decode: async (data: Uint8Array) => G.__inflate(data)}
 export const http = {downloadFile: () => ({done: Promise.reject(new Error('sim'))})}
 export const fetch = async (url: string, init: any) => G.__fetch(url, init)

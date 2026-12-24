@@ -194,9 +194,9 @@ function Ask(res: string, title: string, body: string, yes: string, act: () => v
       Row({justify: 'end'}, [Tap('@icons/close-s.png', close)]).style({width: inner}),
       Icon(res, 40),
       Space(12),
-      Text({str: title, align: 'center'}).style({width: row, fontSize: 22, textColor: C.text}),
+      Text({str: title, align: 'center', gravity: 'center'}).style({width: row, fontSize: 22, textColor: C.text}),
       Space(8),
-      Text({str: body, align: 'center'}).style({width: row, fontSize: 15, textColor: C.dim}),
+      Text({str: body, align: 'center', gravity: 'center'}).style({width: row, fontSize: 15, textColor: C.dim}),
       Space(24),
       Text({str: yes, align: 'center', gravity: 'center'}).style({width: row, height: 50, fontSize: 17, textColor: ink, backgroundColor: back, borderRadius: 25, focusable: true}).onClick(act),
       Space(28),
@@ -212,13 +212,14 @@ function Home(): UI {
     Row({align: 'center'}, [
       Row({align: 'center'}, [
         Tap('@icons/search-s.png', search),
-        TextField({bind: p.query, controller: field, placeholder: '英文片名 年份', imeAction: 'search', autoCorrect: false, capitalization: 'words'})
-          .style({width: beside, height: TAP, fontSize: 17, textColor: C.text, placeholderColor: C.dim, cursorColor: C.green, backgroundColor: NONE})
+        TextField({bind: p.query, controller: field, placeholder: '片名', imeAction: 'search', autoCorrect: false, capitalization: 'words'})
+          .style({width: beside, height: TAP, padding: {top: 11, bottom: 11}, fontSize: 17, textColor: C.text, placeholderColor: C.dim, cursorColor: C.green, backgroundColor: NONE})
           .onEvent('submit', search),
       ]).style({height: TAP, borderRadius: 12, backgroundColor: C.group}),
       Space(8),
       Tap('@icons/plus-w.png', () => { void app.importFile() }, C.raised),
     ]),
+    p.films.get().length ? Guesses() : Space(0),
     p.translating.get() ? Translating() : Space(0),
     p.resume.get() ? Column({}, [Space(20), Resume()]) : Space(0),
     Space(20),
@@ -231,6 +232,35 @@ function Home(): UI {
         ? Link('@icons/tune-w.png', '识别与翻译', () => go('service'))
         : Row({align: 'center'}, [Icon('@icons/tune-w.png'), Space(12), Words('识别与翻译', 17, C.text, tag, 1), Icon('@icons/warn-o.png', 20), Space(6), Words('没填密钥', 15, C.orange, state(66), 1)])
           .style({width: inner, height: 52, padding: side, focusable: true}).onClick(() => go('service')),
+    ]).style({width: inner, backgroundColor: C.group, borderRadius: 12}),
+  ])
+}
+
+/** 海报。没有时放一个片子图标占住位置，各行的文字才对得齐 */
+function Poster(res: string | undefined): UI {
+  return res
+    ? Image({res, fit: 'crop'}).style({width: 40, height: 60, borderRadius: 6, backgroundColor: C.raised})
+    : Stack({gravity: 'center'}, [Icon('@icons/film-s-big.png', 20)]).style({width: 40, height: 60, borderRadius: 6, backgroundColor: C.raised})
+}
+
+/** 拿不准是哪部时，看着海报点 */
+function Guesses(): UI {
+  return Column({}, [
+    Space(20),
+    Row({align: 'center'}, [Words('是哪一部？', 15, C.dim, beside, 1), Space(36), Tap('@icons/close-s.png', () => app.phone.films.set([]))]).style({width: inner, padding: {left: PAD, right: 0, top: 0, bottom: 0}}),
+    Column({}, [
+      ForEach(app.phone.films, (f, i) => {
+        Column({}, [
+          i ? Rule(PAD) : Space(0),
+          Row({align: 'center'}, [
+            Poster(f.image), Space(12),
+            Column({justify: 'center'}, [
+              Words(f.title, 17, C.text, says, 2),
+              f.year ? Column({}, [Space(4), Words(`${f.year}`, 13, C.dim, says, 1)]) : Space(0),
+            ]),
+          ]).style({width: inner, height: 80, padding: side, focusable: true}).onClick(() => { void app.choose(f) }),
+        ])
+      }, (f, i) => `${i}:${f.id}:${f.image ?? ''}`),
     ]).style({width: inner, backgroundColor: C.group, borderRadius: 12}),
   ])
 }
@@ -277,8 +307,9 @@ function Films(): UI {
       Column({}, [
         i ? Rule(PAD) : Space(0),
         Row({align: 'center'}, [
+          Poster(e.image), Space(12),
           Column({justify: 'center'}, [
-            Words(e.year ? `${e.title}（${e.year}）` : e.title, 17, C.text, label, 1),
+            Words(e.year ? `${e.title}（${e.year}）` : e.title, 17, C.text, says, 1),
             Space(4),
             Row({align: 'center'}, [
               Text({str: long(e.durationMs)}).style({fontSize: 13, textColor: C.dim}),
@@ -288,11 +319,11 @@ function Films(): UI {
               e.hasEn ? Space(0) : Row({align: 'center'}, [Space(10), Icon('@icons/nowave-o.png', 16), Space(4), Text({str: '不能校准'}).style({fontSize: 13, textColor: C.orange})]),
             ]),
           ]),
-          Space(36),
+          Space(16),
           Icon('@icons/forward-s.png', 16),
-        ]).style({width: inner, height: 64, padding: side, focusable: true}).onClick(() => { void app.open(e) }),
+        ]).style({width: inner, height: 80, padding: side, focusable: true}).onClick(() => { void app.open(e) }),
       ])
-    }, (e, i) => `${i}:${e.id}:${e.title}:${e.durationMs}:${e.hasZh}:${e.hasEn}:${e.zhMachine === true}:${e.partial === true}`),
+    }, (e, i) => `${i}:${e.id}:${e.title}:${e.durationMs}:${e.hasZh}:${e.hasEn}:${e.zhMachine === true}:${e.partial === true}:${e.image ?? ''}`),
   ]).style({width: inner, backgroundColor: C.group, borderRadius: 12})
 }
 
@@ -301,7 +332,7 @@ function Empty(): UI {
     Space(56),
     Icon('@icons/film-s-big.png', 44),
     Space(12),
-    Text({str: '搜片名，或点 + 导入字幕', align: 'center'}).style({width: inner, fontSize: 15, textColor: C.dim}),
+    Text({str: '搜片名，或点 + 导入字幕', align: 'center', gravity: 'center'}).style({width: inner, fontSize: 15, textColor: C.dim}),
     Space(56),
   ])
 }
@@ -366,7 +397,7 @@ function Glasses(): UI {
         : Space(0),
       p.page.get() === 'play' && p.translating.get() && !p.playing.get()
         ? Column({align: 'center', justify: 'center'}, [
-          Text({str: p.translating, align: 'center', maxLines: 1}).style({width: mirror.width, fontSize: 15, textColor: C.text}),
+          Text({str: p.translating, align: 'center', gravity: 'center', maxLines: 1}).style({width: mirror.width, fontSize: 15, textColor: C.text}),
           Space(12),
           Progress({value: p.translated, min: 0, max: 1000}).style({width: half, height: 4, trackColor: C.track, fillColor: C.green, borderRadius: 2}),
           Space(4),
@@ -461,7 +492,7 @@ function Round(res: string, text: string, action: () => void, back = C.raised): 
     Space((RING - 64) / 2),
     Stack({gravity: 'center'}, [Icon(res, 28)]).style({width: 64, height: 64, borderRadius: 32, backgroundColor: back}),
     Space((RING - 64) / 2),
-    Text({str: text, align: 'center', maxLines: 1}).style({width: wing, height: 20, fontSize: 13, textColor: C.dim}),
+    Text({str: text, align: 'center', gravity: 'center', maxLines: 1}).style({width: wing, height: 20, fontSize: 13, textColor: C.dim}),
   ]).style({width: wing, height: RING + 20, focusable: true}).onClick(action)
 }
 function Big(res: string, again: State<boolean>, back: number, action: () => void): UI {
@@ -470,8 +501,8 @@ function Big(res: string, again: State<boolean>, back: number, action: () => voi
       Stack({gravity: 'center'}, [Icon(res, 44)]).style({width: BIG, height: BIG, borderRadius: BIG / 2, backgroundColor: back}),
     ]).style({width: RING, height: RING}),
     again.get()
-      ? Text({str: '重新校准', align: 'center', maxLines: 1}).style({width: RING, height: 20, fontSize: 13, textColor: C.dim})
-      : Text({str: '校准', align: 'center', maxLines: 1}).style({width: RING, height: 20, fontSize: 13, textColor: C.dim}),
+      ? Text({str: '重新校准', align: 'center', gravity: 'center', maxLines: 1}).style({width: RING, height: 20, fontSize: 13, textColor: C.dim})
+      : Text({str: '校准', align: 'center', gravity: 'center', maxLines: 1}).style({width: RING, height: 20, fontSize: 13, textColor: C.dim}),
   ]).style({width: RING, height: RING + 20, focusable: true}).onClick(action)
 }
 /** 圈的大小跟着真实音量走；拿不到音量时只慢慢呼吸，表示还在听。这时点它没有反应：广告要放二十分钟，以为没点上再点一次，不能变成停掉 */
@@ -484,7 +515,7 @@ function Listening(): UI {
           .animate({scaleX: {from: 1, to: 1.15}, scaleY: {from: 1, to: 1.15}}, {duration: 1400, easing: 'easeInOut', iterations: 'infinite', alternate: true}),
       Stack({gravity: 'center'}, [Icon('@icons/wave-g-big.png', 44)]).style({width: BIG, height: BIG, borderRadius: BIG / 2, backgroundColor: 0x0b2a14}),
     ]).style({width: RING, height: RING}),
-    Text({str: '正在听', align: 'center', maxLines: 1}).style({width: RING, height: 20, fontSize: 13, textColor: C.green}),
+    Text({str: '正在听', align: 'center', gravity: 'center', maxLines: 1}).style({width: RING, height: 20, fontSize: 13, textColor: C.green}),
   ]).style({width: RING, height: RING + 20})
 }
 function Play10(res: string, text: string): UI {
@@ -492,7 +523,7 @@ function Play10(res: string, text: string): UI {
     Stack({gravity: 'center'}, [
       Stack({gravity: 'center'}, [Icon(res, 44)]).style({width: BIG, height: BIG, borderRadius: BIG / 2, backgroundColor: C.green}),
     ]).style({width: RING, height: RING}),
-    Text({str: text, align: 'center', maxLines: 1}).style({width: RING, height: 20, fontSize: 13, textColor: C.dim}),
+    Text({str: text, align: 'center', gravity: 'center', maxLines: 1}).style({width: RING, height: 20, fontSize: 13, textColor: C.dim}),
   ]).style({width: RING, height: RING + 20, focusable: true}).onClick(() => app.toggle())
 }
 
@@ -547,7 +578,7 @@ function Find(): UI {
     Row({align: 'center'}, [
       Stack({gravity: 'center'}, [Icon('@icons/search-s.png')]).style({width: TAP, height: TAP}),
       TextField({bind: p.find, placeholder: '听到的英文词', autoCorrect: false, capitalization: 'none'})
-        .style({width: beside, height: TAP, fontSize: 17, textColor: C.text, placeholderColor: C.dim, cursorColor: C.green, backgroundColor: NONE}),
+        .style({width: beside, height: TAP, padding: {top: 11, bottom: 11}, fontSize: 17, textColor: C.text, placeholderColor: C.dim, cursorColor: C.green, backgroundColor: NONE}),
     ]).style({width: inner, height: TAP, borderRadius: 12, backgroundColor: C.group}),
     Space(12),
     Stack({gravity: 'topStart'}, [
@@ -668,7 +699,7 @@ function Service(): UI {
         Row({align: 'center'}, [
           Stack({gravity: 'center'}, [Icon('@icons/key-s.png')]).style({width: TAP, height: TAP}),
           TextField({bind: p.speechKey, placeholder: 'OpenAI 密钥', obscureText: true, autoCorrect: false, capitalization: 'none'})
-            .style({width: beside, height: TAP, fontSize: 17, textColor: C.text, placeholderColor: C.dim, cursorColor: C.green, backgroundColor: NONE}),
+            .style({width: beside, height: TAP, padding: {top: 11, bottom: 11}, fontSize: 17, textColor: C.text, placeholderColor: C.dim, cursorColor: C.green, backgroundColor: NONE}),
         ]).style({width: inner, height: TAP, borderRadius: 12, backgroundColor: C.group}),
         Note('校准时，声音会实时传给 OpenAI，费用记在你的账户上。应用不保存录音。'),
       ])
@@ -695,7 +726,7 @@ function Service(): UI {
     Row({align: 'center'}, [
       Stack({gravity: 'center'}, [Icon('@icons/key-s.png')]).style({width: TAP, height: TAP}),
       TextField({bind: p.apiKey, placeholder: '翻译密钥', obscureText: true, autoCorrect: false, capitalization: 'none'})
-        .style({width: beside, height: TAP, fontSize: 17, textColor: C.text, placeholderColor: C.dim, cursorColor: C.green, backgroundColor: NONE}),
+        .style({width: beside, height: TAP, padding: {top: 11, bottom: 11}, fontSize: 17, textColor: C.text, placeholderColor: C.dim, cursorColor: C.green, backgroundColor: NONE}),
     ]).style({width: inner, height: TAP, borderRadius: 12, backgroundColor: C.group}),
     Note('没有中文时才用。翻译时，英文字幕会发给它。'),
     Space(20),
@@ -705,7 +736,7 @@ function Service(): UI {
       Rule(),
       Link('@icons/tune-w.png', '高级', () => go('check')),
     ]).style({width: inner, backgroundColor: C.group, borderRadius: 12}),
-    Note('密钥只存在这台手机里。字幕来自第三方网站 SubtitleCat，仅供个人观影参考。'),
+    Note('密钥只存在这台手机里。片名和海报来自 IMDb，字幕来自 SubtitleCat，仅供个人观影参考。'),
   ])
 }
 function Result(ok: boolean, text: string): UI {
@@ -719,7 +750,7 @@ function Check(): UI {
     Row({align: 'center'}, [
       Space(PAD),
       TextField({bind: p.model, placeholder: '模型名称', autoCorrect: false, capitalization: 'none'})
-        .style({width: label, height: TAP, fontSize: 17, textColor: C.text, placeholderColor: C.dim, cursorColor: C.green, backgroundColor: NONE}),
+        .style({width: label, height: TAP, padding: {top: 11, bottom: 11}, fontSize: 17, textColor: C.text, placeholderColor: C.dim, cursorColor: C.green, backgroundColor: NONE}),
     ]).style({width: inner, height: TAP, borderRadius: 12, backgroundColor: C.group}),
     Note('一般不用改。'),
     Space(20),

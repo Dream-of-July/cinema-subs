@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  cinemaSpeed, cleanEnglish, decodeSubtitleBytes, estimateShift, isChinese, mergeBilingual, parseSubtitles, shiftCues, splitForDisplay, splitLanguages, toTrack,
+  balanceLines, cinemaSpeed, cleanEnglish, decodeSubtitleBytes, estimateShift, isChinese, mergeBilingual, parseSubtitles, shiftCues, splitLanguages, toTrack,
 } from '../src/core/subtitle.ts'
 import { AppError } from '../src/core/types.ts'
 
@@ -105,14 +105,14 @@ test('merges qualifying overlaps even when one English cue covers two Chinese cu
   assert.equal(toTrack({ id: 'demo', title: '示例', durationMs: 7000 }, cues).durationMs, 7000)
 })
 
-test('wraps at punctuation, counts half-width characters and keeps overflow', () => {
-  assert.equal(splitForDisplay('甲乙，丙丁戊', 4, 2), '甲乙，\n丙丁戊')
-  assert.equal(splitForDisplay('甲乙，丙', 2, 3), '甲\n乙，\n丙')
-  assert.equal(splitForDisplay('甲AB乙丙丁戊', 2, 2), '甲AB\n乙丙丁戊')
-  assert.equal(splitForDisplay('甲Ａ乙', 2, 3), '甲Ａ\n乙')
-  assert.equal(splitForDisplay('甲\n乙\n丙', 8, 2), '甲\n乙 丙')
-  assert.equal(splitForDisplay('𠀀乙', 1, 2), '𠀀\n乙')
-  assert.equal(splitForDisplay('', 4, 2), '')
+test('wraps at punctuation, counts half-width characters and keeps every character', () => {
+  assert.deepEqual(balanceLines('甲乙，丙丁戊', 4), ['甲乙，', '丙丁戊'])
+  assert.deepEqual(balanceLines('甲乙，丙', 2), ['甲', '乙，', '丙'])
+  assert.deepEqual(balanceLines('甲AB乙', 2), ['甲', 'AB乙'])
+  assert.deepEqual(balanceLines('甲Ａ乙', 2), ['甲', 'Ａ乙'])
+  assert.deepEqual(balanceLines('甲\n乙\n丙', 8), ['甲', '乙', '丙'])
+  assert.deepEqual(balanceLines('𠀀乙', 1), ['𠀀', '乙'])
+  assert.deepEqual(balanceLines('', 4), [])
 })
 
 const lines = (...texts: string[]) => texts.map((text, i) => ({ start: i * 3000, end: i * 3000 + 2000, text }))

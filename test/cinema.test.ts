@@ -1,3 +1,4 @@
+import {readFileSync} from 'node:fs'
 import test, { beforeEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
@@ -49,7 +50,7 @@ beforeEach(async () => {
   G.__store.clear()
   toasts.length = 0
   Object.assign(G, { __toast: (text: string) => toasts.push(text), __fetch: async () => { throw new Error('offline') },
-    __asr: undefined, __stream: 1000, __words: undefined, __mic: undefined, __mics: undefined, __mics_used: [], __socket: undefined, __pick: undefined })
+    __asr: undefined, __stream: 1000, __words: undefined, __mic: undefined, __mics: undefined, __mics_used: [], __socket: undefined, __pick: undefined, __image: undefined })
 })
 const open = async (...tracks: Track[]) => {
   const app = last = await boot(...tracks)
@@ -952,4 +953,95 @@ test('a phone that sleeps with the screen locked does not fall behind the film',
   const before = at(app)
   for (let i = 0; i < 600; i++) { clock += 1000; mock.timers.tick(1000 + (i % 50 === 0 ? 1 : 0)) }
   assert.equal(Math.round(at(app) - before), 600_000)
+})
+
+const IMDB = 'https://v3.sg.media-imdb.com/'
+const lights = { id: 'tt1', l: 'Harbour Lights', y: 2020, qid: 'movie', i: { imageUrl: 'https://m.media-amazon.com/images/M/a._V1_.jpg' } }
+const other = { id: 'tt2', l: 'Harbour Nights', y: 2021, qid: 'movie' }
+/** Guesses, posters and a subtitle site with several copies. Requests past the first few never answer, so some are always running when the choice is made. */
+const internet = (guesses: unknown[], copies = 12) => {
+  const asked: string[] = []
+  let details = 0
+  const fetch = async (url: string) => {
+    asked.push(url)
+    if (url.startsWith(IMDB)) return { ok: true, status: 200, text: async () => JSON.stringify({ d: guesses }) }
+    if (url.includes('/images/')) return { ok: true, status: 200, arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer }
+    if (url.includes('index.php')) return { ok: true, status: 200, text: async () => copies
+      ? `<table><tr><th>Name</th></tr>${Array.from({ length: copies }, (_, i) => `<tr><td><a href="subs/${i + 1}/Harbour.Lights.2020.html">Harbour Lights (2020) ${i}</a> (translated from English)<td>&nbsp;<td>95 KB<td>${90 - i} downloads<td>3 languages</tr>`).join('')}</table>`
+      : '<p>No subtitles found.</p>' }
+    if (url.endsWith('.html') && ++details > 5) return new Promise(() => {})
+    return site(url)
+  }
+  return { asked, fetch }
+}
+
+test('a search still opens the film on a phone that throws while cancelling requests', async t => {
+  const abort = AbortController.prototype.abort
+  const touchy = t.mock.method(AbortController.prototype, 'abort', function (this: AbortController) { abort.call(this); throw new Error('[BuildContext:requireCurrent]') })
+  const app = last = await boot(), net = internet([lights])
+  G.__fetch = net.fetch
+  app.phone.query.set('Harbour Lightss')
+  const searching = app.search()
+  await pass(30_000)
+  // The test runner cancels things of its own when a test ends
+  touchy.mock.restore()
+  await searching
+  assert.equal(app.phone.error.get(), '')
+  assert.equal(app.phone.page.get(), 'play')
+  assert.equal(app.phone.title.get(), 'Harbour Lights')
+  assert.equal(stored('library')[0].poster, 'posters/tt1.jpg')
+})
+
+test('an uncertain name lists films to choose from; a Chinese name works too', async () => {
+  G.__image = async () => 'network:1'
+  const app = last = await boot(), net = internet([lights, other])
+  G.__fetch = net.fetch
+  app.phone.query.set('港口')
+  await app.search()
+  assert.deepEqual(app.phone.films.get().map(f => f.title), ['Harbour Lights', 'Harbour Nights'])
+  await settle()
+  assert.deepEqual(app.phone.films.get().map(f => f.image), ['network:1', undefined], 'a poster shows only once it has loaded')
+  assert.equal(app.phone.page.get(), 'home')
+  assert.ok(net.asked.every(url => url.startsWith(IMDB)))
+  const choosing = app.choose(app.phone.films.get()[0]!)
+  await pass(30_000)
+  await choosing
+  assert.equal(app.phone.page.get(), 'play')
+  assert.deepEqual(app.phone.films.get(), [])
+})
+
+test('a film without subtitles is named in the message, and an unknown Chinese name asks for English', async () => {
+  const app = last = await boot()
+  G.__fetch = internet([lights], 0).fetch
+  app.phone.query.set('港口之光')
+  await app.search()
+  assert.match(app.phone.error.get(), /还没有《Harbour Lights》/)
+  G.__fetch = internet([], 0).fetch
+  await app.search()
+  assert.match(app.phone.error.get(), /没认出「港口之光」/)
+})
+
+test('the poster stays when the film is saved again, and a missing one is filled in only for a sure match', async () => {
+  const net = internet([lights, other])
+  G.__fetch = net.fetch
+  const app = last = await boot(film('a'), film('b', { title: 'Harbour', year: undefined }))
+  await pass(1000)
+  const posters = () => Object.fromEntries(stored('library').map((e: { id: string; poster?: string }) => [e.id, e.poster]))
+  assert.deepEqual(posters(), { a: 'posters/tt1.jpg', b: '' })
+  await saveTrack(film('a'))
+  assert.equal(posters().a, 'posters/tt1.jpg')
+  assert.ok(stored('library').every((e: object) => !('image' in e)), 'a loaded picture is only good for this run')
+  assert.equal(app.phone.entries.get().find(e => e.id === 'a')!.poster, 'posters/tt1.jpg')
+})
+
+test('only functions a tap starts may show a toast', () => {
+  // The compiler makes any function that contains Toast.show ask for the current screen on its first line,
+  // which throws on the phone once that function runs after an await
+  const lines = readFileSync(new URL('../src/app/cinema.ts', import.meta.url), 'utf8').split('\n'), owners = new Set<string>()
+  let method = ''
+  for (const line of lines) {
+    method = /^  (?:private )?(?:async )?(\w+)\(.*\{$/.exec(line)?.[1] ?? method
+    if (line.includes('Toast.show(')) owners.add(method)
+  }
+  assert.deepEqual([...owners].sort(), ['busy', 'importFile', 'keepShift', 'translateTrack'])
 })

@@ -269,3 +269,14 @@ test('moves Chinese onto the English timeline and says so, or warns when the ver
   pick(srt(en, at), srt(zh, irregular(8)))
   assert.equal((await importFromPhone())!.warning, '两份字幕可能不是同一个版本，中文可能对不准')
 })
+
+test('the title survives a phone that replaces Chinese characters in file names', async () => {
+  const zh = new TextEncoder().encode(srt(['晚安', '再见'])), en = new TextEncoder().encode(srt(['Good night', 'Goodbye']))
+  const put = (name: string, bytes: Uint8Array) => { phone.picked = [name]; phone.disk.set(name, bytes) }
+  put('___3.zip', zip([['灯塔3.zh.srt', zh], ['灯塔3.en.srt', en]]))
+  assert.equal((await importFromPhone())!.track.title, '灯塔3')
+  put('Harbour_Light__2026__-_x.zh-Hans.srt', zh)
+  assert.equal((await importFromPhone())!.track.title, 'Harbour Light 2026 - x')
+  put('____.srt', zh)
+  assert.equal((await importFromPhone())!.track.title, '导入的字幕')
+})

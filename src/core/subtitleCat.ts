@@ -1,3 +1,4 @@
+import { quietAbort } from './requestDeadline.ts'
 import { parseSubtitles } from './subtitle.ts'
 import { AppError, type FetchLike } from './types.ts'
 
@@ -303,8 +304,8 @@ async function requestText(url: string, fetch: FetchLike, { setTimer, signal }: 
   try {
     return await new Promise<string>((resolve, reject) => {
       abort = () => {
-        controller.abort()
         reject(networkError())
+        quietAbort(controller)
       }
       signal?.addEventListener('abort', abort)
       cancelTimer = setTimer(abort, requestMs)
@@ -671,8 +672,8 @@ export async function autoPick(
   const year = 'year' in chosen ? chosen.year : namedYear(query)?.year ?? new Date().getFullYear()
   const deadline = new AbortController()
   const sampling = new AbortController()
-  const cancelDeadline = setTimer(() => { deadline.abort(); sampling.abort() }, selectionMs)
-  const cancelSampling = setTimer(() => sampling.abort(), samplingMs)
+  const cancelDeadline = setTimer(() => { quietAbort(deadline); quietAbort(sampling) }, selectionMs)
+  const cancelSampling = setTimer(() => quietAbort(sampling), samplingMs)
   const scope = { setTimer, signal: deadline.signal }
   const sampleScope = { setTimer, signal: sampling.signal }
   const candidates: Candidate[] = []
@@ -759,7 +760,7 @@ export async function autoPick(
       }
       start(slot)
     }
-    sampling.abort()
+    quietAbort(sampling)
     await Promise.all(pending.values())
     if (!choice.group.length) {
       if (failures.has('SERVICE')) throw serviceError()
@@ -797,8 +798,8 @@ export async function autoPick(
     return { match: selected.match, en: selected.en, zh, alternatives: choice.candidates
       .filter(item => item !== selected).map(item => item.match), verified: agreeing > 1, agreeing, steady, note }
   } finally {
-    sampling.abort()
-    deadline.abort()
+    quietAbort(sampling)
+    quietAbort(deadline)
     cancelSampling()
     cancelDeadline()
   }

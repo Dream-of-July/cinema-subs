@@ -1,6 +1,6 @@
 {
   "package": "com.qiyue.cinemasubs",
-  "version": "0.3.0+7",
+  "version": "0.5.0+9",
   "name": "@string/app_name",
   "lang": "system",
   "icon": "res/app_icon.png",
@@ -10,6 +10,8 @@
     "api.anthropic.com",
     "api.openai.com",
     "api.deepseek.com",
-    "www.subtitlecat.com"
+    "www.subtitlecat.com",
+    "v3.sg.media-imdb.com",
+    "m.media-amazon.com"
   ]
 }

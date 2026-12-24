@@ -1,6 +1,6 @@
 import { AppError, type FetchLike, type Heard } from './types.ts'
 import type { Recognizer, SpeechError, SpeechOptions, SpeechResult, SpeechSession } from './listenSession.ts'
-import { requestDeadline, type RequestTimers } from './requestDeadline.ts'
+import { requestDeadline, type RequestTimers, quietAbort } from './requestDeadline.ts'
 
 // Bivariant callbacks also accept WebSocket's more specific native event types.
 type SocketHandler<T> = { handle(event: T): void }['handle']
@@ -376,7 +376,7 @@ export class RealtimeRecognizer implements Recognizer {
 
   private release(capture: Capture, completed = false) {
     this.capture = undefined
-    capture.abort.abort()
+    quietAbort(capture.abort)
     capture.drained?.()
     capture.early.length = 0
     capture.pending.clear()

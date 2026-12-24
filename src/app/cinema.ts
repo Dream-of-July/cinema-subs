@@ -1,20 +1,21 @@
-import {audioCapture, type AudioSource, fetch, performance, speechRecognition, State, state, storage, Toast, WebSocket} from 'rapp'
+import {audioCapture, type AudioSource, fetch, imageLoader, performance, speechRecognition, State, state, storage, Toast, WebSocket} from 'rapp'
 import {AutoAligner} from '../core/align.ts'
 import {PlaybackClock, type ClockSnapshot} from '../core/clock.ts'
 import {CueCursor} from '../core/cursor.ts'
 import {FineAligner, type Settled} from '../core/fineAlign.ts'
 import {linesBefore, linesFrom, searchLines, type LineChoice} from '../core/findLine.ts'
 import {errorDetail, ListenSession, type ListenStatus, type Recognizer} from '../core/listenSession.ts'
-import {filmQueries} from '../core/filmQuery.ts'
+import {sureFilm, suggestFilms, type Film} from '../core/filmInfo.ts'
+import {filmQueries, type FilmQuery} from '../core/filmQuery.ts'
 import {requestDeadline} from '../core/requestDeadline.ts'
-import {cinemaSpeed, cutAt25, mergeBilingual, toTrack} from '../core/subtitle.ts'
+import {cinemaSpeed, cutAt25, isChinese, mergeBilingual, toTrack} from '../core/subtitle.ts'
 import {autoPick, fetchPair, type LibraryMatch} from '../core/subtitleCat.ts'
 import {properNames} from '../core/names.ts'
 import {RealtimeRecognizer, type RealtimeSocket} from '../core/realtimeAsr.ts'
 import {isMachineChinese, testTranslate, translateCues} from '../core/translate.ts'
 import {AppError, type Cue, type FetchLike, type Heard, type Track, type TranslatorConfig} from '../core/types.ts'
-import {blockTop, CANVAS, ENGLISH_SIZE, formatTime, LINE_RATIO, paginate, usableLines} from './caption.ts'
-import {importFromPhone, listEntries, loadTrack, removeTrack, saveTrack, type Entry} from './library.ts'
+import {blockTop, CANVAS, ENGLISH_SIZE, formatTime, holdForReading, LINE_RATIO, pageAt, paginate, usableLines} from './caption.ts'
+import {importFromPhone, listEntries, loadTrack, removeTrack, savePoster, saveTrack, setPoster, type Entry} from './library.ts'
 import {DEFAULTS, loadSettings, PROVIDERS, saveSettings, type Provider, type Settings} from './settings.ts'
 
 export type PageName = 'home' | 'play' | 'display' | 'service' | 'check' | 'find'
@@ -132,6 +133,12 @@ function catchUp(): number {
 const pause = (ms: number) => new Promise<void>(resolve => { setTimeout(resolve, ms) })
 const netFetch: FetchLike = (url, init) => fetch(url, init as Parameters<typeof fetch>[1])
 
+const posterBytes = async (url: string): Promise<ArrayBuffer> => {
+  const response = await fetch(url)
+  if (!response.ok) throw new Error('poster')
+  return response.arrayBuffer()
+}
+
 const codeOf = (error: unknown): string => String((error as {code?: unknown} | null)?.code ?? '')
 
 function reason(error: unknown): string {
@@ -223,7 +230,7 @@ export class CinemaApp {
     find: state(''), choices: state<LineChoice>([]), findNote: state(''),
     /** 选台词时翻到全片的哪里，0 到 1000 */
     browse: state(0), browseTime: state(''),
-    trim: state(''), query: state(''), matches: state<LibraryMatch>([]), source: state(''),
+    trim: state(''), query: state(''), films: state<Film & {image?: string}>([]), matches: state<LibraryMatch>([]), source: state(''),
     fontSize: state(28), height: state(15), lines: state(2), showEnglish: state(false),
     apiKey: state(''), model: state(''), speechKey: state(''),
     provider: choice<Settings['provider']>('anthropic'), engine: choice<Settings['engine']>('host'), mic: choice<Settings['mic']>('phone'),
@@ -356,22 +363,67 @@ export class CinemaApp {
     this.lastResume = (await storage.get('resume').catch(() => null)) as Resume | null
     this.offerResume()
     this.paintStatus()
+    void this.fillPosters().catch(() => undefined)
   }
 
   private async refresh(): Promise<void> {
-    try { this.phone.entries.set(await listEntries()) } catch (e) { this.fail('片单读取失败：' + reason(e)) }
+    try {
+      this.phone.entries.set((await listEntries()).map(e => ({...e, ...this.pictured(e.poster)})))
+      void this.showPosters()
+    } catch (e) { this.fail('片单读取失败：' + reason(e)) }
+  }
+
+  /** 图片先载好再放进界面。载不出来就一直是占位图标 */
+  private readonly pictures = new Map<string, Promise<string>>()
+  private readonly ready = new Map<string, string>()
+  private pictured(source: string | undefined): {image?: string} {
+    const image = source && this.ready.get(source)
+    return image ? {image} : {}
+  }
+  private picture(source: string): Promise<string> {
+    let loading = this.pictures.get(source)
+    if (!loading) {
+      loading = (async () => imageLoader.load(source).result)().then(image => { this.ready.set(source, image); return image }, e => {
+        this.trace('poster fail', errorDetail(e).slice(0, 80))
+        this.pictures.delete(source)
+        return ''
+      })
+      this.pictures.set(source, loading)
+    }
+    return loading
+  }
+  private async showPosters(): Promise<void> {
+    const {entries, films} = this.phone
+    const missing = [...entries.get(), ...films.get()].filter(x => x.poster && !x.image).map(x => x.poster!)
+    if (!missing.length) return
+    const images = await Promise.all(missing.map(source => this.picture(source)))
+    if (!images.some(Boolean)) return
+    entries.set(entries.get().map(e => ({...e, ...this.pictured(e.poster)})))
+    if (films.get().length) films.set(films.get().map(f => ({...f, ...this.pictured(f.poster)})))
   }
 
   private say(tone: Tone, text: string): void { this.phone.tone.set(tone); this.phone.sync.set(text) }
   private fail(message: string, needsKey = false): void { this.phone.errorKey.set(needsKey); this.phone.error.set(message) }
   dismissError(): void { this.phone.error.set('') }
 
+  /**
+   * 编译器会在含有 Toast.show 的函数第一行取当前界面，等过网络再进这样的函数就会抛错。
+   * 所以后面才发生的提示写进 notice，由点按时就开始的 busy 来弹
+   */
+  private notice = ''
   private async busy(label: string, work: () => Promise<void>): Promise<void> {
     const doing = this.phone.busy.get()
     if (doing) { Toast.show(doing.replace(/…$/, '') + '，请稍等', {replace: true}); return }
     this.phone.error.set('')
     this.phone.busy.set(label)
-    try { await work() } catch (e) { this.fail(reason(e), codeOf(e) === 'AUTH') } finally { this.phone.busy.set('') }
+    try { await work() } catch (e) {
+      // 没归类的错误，界面上只有一句「出错了」，原因要留在记录里
+      if (!(e instanceof AppError)) this.trace('failed', `${label} ${errorDetail(e)}`.slice(0, 160))
+      this.fail(reason(e), codeOf(e) === 'AUTH')
+    } finally { this.phone.busy.set('') }
+    const notice = this.notice
+    this.notice = ''
+    if (notice) Toast.show(notice)
   }
 
   // ---------- 选片 ----------
@@ -412,7 +464,7 @@ export class CinemaApp {
     this.track = track
     this.names = properNames(track)
     this.entry = entry
-    this.cursor = new CueCursor(track.cues)
+    this.cursor = new CueCursor(holdForReading(track.cues))
     this.aligner = null
     this.startOver()
     this.mark = null
@@ -485,11 +537,12 @@ export class CinemaApp {
   }
 
   /** 存下并打开。返回 false 表示用户已经去了别的页面，只存不打开 */
-  private async adopt(track: Track): Promise<boolean> {
+  private async adopt(track: Track, poster?: string): Promise<boolean> {
     await this.abandon(track.id)
-    const entry = await saveTrack(track)
+    const entry = await saveTrack(track, poster)
     await this.refresh()
-    if (this.phone.page.get() !== 'home') { Toast.show('字幕准备好了，在首页'); return false }
+    void this.fillPosters().catch(() => undefined)
+    if (this.phone.page.get() !== 'home') { this.notice = '字幕准备好了，在首页'; return false }
     this.leave()
     this.inCinema()
     this.use(track, entry)
@@ -497,32 +550,70 @@ export class CinemaApp {
     return true
   }
 
-  /** 按片名到字幕库里找，多份互相核对后自动选一份 */
+  /** 先认出是哪部片，再去找字幕。拿不准是哪部时列出来让用户点 */
   search(): Promise<void> {
     return this.busy('正在搜索…', async () => {
-      const query = this.phone.query.get().trim()
+      const query = this.phone.query.get().trim(), thisYear = new Date().getFullYear()
       if (!query) throw new AppError('INPUT', '先写片名')
-      if (/[\u3400-\u9fff]/.test(query) || !/[a-z\d]/i.test(query)) throw new AppError('INPUT', '字幕库只认英文片名，例如 Inception 2010')
-      for (const {title, year} of filmQueries(query, new Date().getFullYear())) {
-        let found: Awaited<ReturnType<typeof autoPick>>
-        try { found = await autoPick(title, netFetch, text => this.phone.busy.set(text + '…'), {year}) } catch (e) {
-          if (codeOf(e) === 'NOT_FOUND') continue
-          throw e
-        }
-        const real = found.match.year ?? year
-        // 同一部片再搜一次就更新原来那条，自己译过的留着
-        const old = this.phone.entries.get().find(e => !e.builtIn && !e.ownZh && e.id.startsWith('lib') && e.title === title && e.year === real)
-        const track = toTrack({
-          id: old?.id ?? `lib${Date.now()}`, title, ...(real ? {year: real} : {}), zhMachine: machineMade(found.match, found.zh.length), jumpy: !found.steady,
-        }, mergeBilingual(found.zh, found.en))
-        if (!await this.adopt(track)) return
-        this.phone.source.set(found.note)
-        this.phone.matches.set(found.alternatives.slice(0, 6))
-        this.used = found.match
-        return
-      }
-      throw new AppError('NOT_FOUND', `没找到「${query}」的字幕。检查英文片名，或在后面加上映年份，例如 Inception 2010。`)
+      this.phone.films.set([])
+      const films = await suggestFilms(query, netFetch, thisYear), film = sureFilm(query, films, thisYear)
+      if (film) return this.fetchFilm(film)
+      if (films.length) { this.phone.films.set(films); void this.showPosters(); return }
+      if (isChinese(query) || !/[a-z\d]/i.test(query)) throw new AppError('NOT_FOUND', `没认出「${query}」。换个叫法，或者写英文片名，例如 Inception 2010。`)
+      if (!await this.findSubtitles(filmQueries(query, thisYear))) throw new AppError('NOT_FOUND', `没找到「${query}」的字幕。检查英文片名，或在后面加上映年份，例如 Inception 2010。`)
     })
+  }
+
+  /** 点了候选里的一部 */
+  choose(film: Film): Promise<void> {
+    return this.busy('正在搜索…', () => this.fetchFilm(film))
+  }
+
+  private async fetchFilm(film: Film): Promise<void> {
+    const {title, year} = film
+    if (!await this.findSubtitles(year ? [{title, year}] : [{title}], film)) throw new AppError('NOT_FOUND', `字幕库里还没有《${title}》。刚上映的片子常要等几天，也可以点右上角加号导入。`)
+  }
+
+  /** 到字幕库里找，多份互相核对后自动选一份。返回 false 表示都没有 */
+  private async findSubtitles(tries: FilmQuery[], film?: Film): Promise<boolean> {
+    for (const {title, year} of tries) {
+      let found: Awaited<ReturnType<typeof autoPick>>
+      try { found = await autoPick(title, netFetch, text => this.phone.busy.set(text + '…'), {year}) } catch (e) {
+        if (codeOf(e) === 'NOT_FOUND') continue
+        throw e
+      }
+      const real = found.match.year ?? year
+      // 同一部片再搜一次就更新原来那条，自己译过的留着
+      const old = this.phone.entries.get().find(e => !e.builtIn && !e.ownZh && e.id.startsWith('lib') && e.title === title && e.year === real)
+      const track = toTrack({
+        id: old?.id ?? `lib${Date.now()}`, title, ...(real ? {year: real} : {}), zhMachine: machineMade(found.match, found.zh.length), jumpy: !found.steady,
+      }, mergeBilingual(found.zh, found.en))
+      const opened = await this.adopt(track, film ? await savePoster(film, posterBytes) : undefined)
+      this.phone.films.set([])
+      if (!opened) return true
+      this.phone.source.set(found.note)
+      this.phone.matches.set(found.alternatives.slice(0, 6))
+      this.used = found.match
+      return true
+    }
+    return false
+  }
+
+  /** 给还没有海报的影片补一张。只在认得准时补，配错海报比没有更糟 */
+  private async fillPosters(): Promise<void> {
+    const thisYear = new Date().getFullYear()
+    for (const entry of this.phone.entries.get().filter(e => !e.builtIn && e.poster === undefined).slice(0, 8)) {
+      const query = entry.year ? `${entry.title} ${entry.year}` : entry.title
+      const films = await suggestFilms(query, netFetch, thisYear)
+      // 一部也没有，可能只是没网，下次再试
+      if (!films.length) continue
+      const film = sureFilm(query, films, thisYear)
+      const poster = film ? await savePoster(film, posterBytes) : ''
+      if (film && !poster) continue
+      await setPoster(entry.id, poster)
+      this.phone.entries.set(this.phone.entries.get().map(e => e.id === entry.id ? {...e, poster} : e))
+      void this.showPosters()
+    }
   }
 
   /** 自动选的不合适时，换成列表里的另一份。放映中换，位置接着走 */
@@ -599,7 +690,7 @@ export class CinemaApp {
       // 只换字幕内容，不动时间
       this.track = next
       this.entry = entry
-      this.cursor = new CueCursor(next.cues)
+      this.cursor = new CueCursor(holdForReading(next.cues))
       this.phone.removable.set(true)
       this.flags(next)
     }
@@ -1558,10 +1649,7 @@ export class CinemaApp {
     this.due = undefined
     if (!this.clock.isRunning() || !this.cursor) return
     const edges = [(Math.floor(at / 1000) + 1) * 1000, this.cursor.next(at)?.start ?? Infinity]
-    if (cue) {
-      const length = Math.max(1, cue.end - cue.start), pages = this.pages(cue).length
-      edges.push(cue.start + length * (Math.floor((at - cue.start) / length * pages) + 1) / pages)
-    }
+    if (cue) edges.push(pageAt(cue, this.pages(cue), at).until)
     const wait = this.slide ? 100 : Math.max(1, Math.ceil((Math.min(...edges) - at) / this.clock.rate()))
     this.dueAt = now() + wait
     this.due = setTimeout(() => {
@@ -1598,7 +1686,7 @@ export class CinemaApp {
     let zh = ''
     if (cue) {
       const pages = this.pages(cue)
-      zh = pages[Math.min(pages.length - 1, Math.floor((at - cue.start) / Math.max(1, cue.end - cue.start) * pages.length))]!
+      zh = pages[pageAt(cue, pages, at).index]!
     }
     this.paint(zh, cue?.en?.replace(/\s+/g, ' ') ?? '')
   }

@@ -1,6 +1,6 @@
 import { AppError, type FetchLike, type Heard } from './types.ts'
 import { CLOUD_SEGMENT_ERROR, type Recognizer, type SpeechError, type SpeechOptions, type SpeechResult, type SpeechSession } from './listenSession.ts'
-import { requestDeadline, type RequestTimers } from './requestDeadline.ts'
+import { requestDeadline, type RequestTimers, quietAbort } from './requestDeadline.ts'
 
 interface CloudConfig { baseUrl: string; apiKey: string; model: string }
 interface CloudDeps extends RequestTimers {
@@ -194,7 +194,7 @@ export class CloudRecognizer implements Recognizer {
 
   private release(capture: Capture) {
     this.capture = undefined
-    capture.abort.abort()
+    quietAbort(capture.abort)
     capture.history.length = 0
     capture.segment = undefined
     capture.block.fill(0)

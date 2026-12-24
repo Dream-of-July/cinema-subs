@@ -507,3 +507,20 @@ test('the 60-second deadline covers stalled response bodies and shares the retry
   assert.ok(signals.every(signal => signal.aborted))
   assert.equal(deadlines.size, 0)
 })
+
+test('the prompt keeps later lines, speakers and answers where they are said and marks the pauses', async () => {
+  const cues = [
+    { start: 0, end: 1000, en: 'If the tide turns' }, { start: 1100, end: 2000, en: 'we leave at dawn.' },
+    { start: 2600, end: 3000, en: 'Ready?' }, { start: 3050, end: 3500, en: 'Yes.' }, { start: 9000, end: 9900, en: 'Go.' },
+  ]
+  let system = ''
+  const result = await translateCues(cues, ctx, cfg, { fetch: scripted((text, _, ids) => {
+    if (!ids.length) return completion(JSON.stringify(plan))
+    system = text
+    return translatedRows(ids)
+  }) })
+  assert.equal(result.fallbackCount, 0)
+  assert.match(system, /不要把后一行的内容挪到前一行/)
+  assert.match(system, /不跨说话人或问答边界调换内容/)
+  assert.match(system, /编号 3、5 的前面有明显停顿/)
+})

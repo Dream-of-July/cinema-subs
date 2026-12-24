@@ -1,10 +1,11 @@
 import {compress, files, resources, storage} from 'rapp'
-import {decodeSubtitleBytes, estimateShift, mergeBilingual, parseSubtitles, shiftCues, splitLanguages, toTrack, type Subtitle} from '../core/subtitle.ts'
+import {decodeSubtitleBytes, estimateShift, isChinese, mergeBilingual, parseSubtitles, shiftCues, splitLanguages, toTrack, type Subtitle} from '../core/subtitle.ts'
 import {decodeSubtitle, unzipSubtitles, type CodePage} from '../core/subtitleFile.ts'
+import type {Film} from '../core/filmInfo.ts'
 import {AppError, type Track, type TrackIndex} from '../core/types.ts'
 
-/** partial：翻译到一半，还能接着译；ownZh 同 Track */
-export type Entry = TrackIndex['tracks'][number] & {builtIn: boolean; partial?: true; ownZh?: true}
+/** partial：翻译到一半，还能接着译；ownZh 同 Track；poster 是存在手机里的海报，空串是找过没有；image 是这次运行里载好的图，不存 */
+export type Entry = TrackIndex['tracks'][number] & {builtIn: boolean; partial?: true; ownZh?: true; poster?: string; image?: string}
 const KEY = 'library'
 const CHUNK = 96 * 1024
 
@@ -34,7 +35,7 @@ function usable(list: unknown): Entry[] {
 }
 
 async function ownEntries(): Promise<Entry[]> {
-  return usable(await storage.get(KEY)).map(e => ({...e, builtIn: false}))
+  return usable(await storage.get(KEY)).map(({image: _, ...e}) => ({...e, builtIn: false}))
 }
 
 let writing: Promise<unknown> = Promise.resolve()
@@ -61,7 +62,7 @@ export async function loadTrack(entry: Entry): Promise<Track> {
   return readJson<Track>(entry.builtIn ? await resources.resolvePath('@' + entry.file) : entry.file)
 }
 
-export async function saveTrack(track: Track): Promise<Entry> {
+export async function saveTrack(track: Track, poster?: string): Promise<Entry> {
   const file = `tracks/${track.id}.json`
   await files.promises.mkdir('tracks', {recursive: true})
   // 单次写入上限 128 KiB，按字节分块；先写临时文件，写完再替换
@@ -74,9 +75,28 @@ export async function saveTrack(track: Track): Promise<Entry> {
     hasZh: track.cues.some(c => c.zh), hasEn: track.cues.some(c => c.en), ...(track.zhMachine ? {zhMachine: true} : {}),
     ...(track.translated ? {partial: true as const} : {}), ...(track.ownZh ? {ownZh: true as const} : {}), builtIn: false,
   }
-  await changeOwn(own => [...own.filter(o => o.id !== entry.id), entry])
+  await changeOwn(own => {
+    // 译完、换字幕都会重存一遍，海报留着
+    const kept = poster ?? own.find(o => o.id === entry.id)?.poster
+    if (kept !== undefined) entry.poster = kept
+    return [...own.filter(o => o.id !== entry.id), entry]
+  })
   return entry
 }
+
+/** 海报存在手机里，影院没信号也看得到。拿不到不算错，返回空串 */
+export async function savePoster(film: Film, get: (url: string) => Promise<ArrayBuffer>): Promise<string> {
+  if (!film.poster) return ''
+  try {
+    const bytes = new Uint8Array(await get(film.poster))
+    if (!bytes.length || bytes.length > CHUNK) return ''
+    await files.promises.mkdir('posters', {recursive: true})
+    await files.promises.writeFile(`posters/${film.id}.jpg`, bytes)
+    return `posters/${film.id}.jpg`
+  } catch { return '' }
+}
+
+export const setPoster = (id: string, poster: string): Promise<void> => changeOwn(own => own.map(o => o.id === id ? {...o, poster} : o))
 
 /** 先从片单里去掉再删文件：中途断掉只会剩个没人用的文件，不会留下打不开的条目。内置影片删不掉。 */
 export async function removeTrack(entry: Entry): Promise<void> {
@@ -141,6 +161,14 @@ function buildTrack(title: string, parts: Part[], skipped: string[]): Imported {
   return finish(matched && shiftMs ? shiftCues(zh, shiftMs) : zh, en)
 }
 
+/** iPhone 交过来的文件名里，中文都变成了下划线；压缩包里面的名字是完好的。哪个有中文就用哪个 */
+function titleFrom(names: string[]): string {
+  const titles = names.map(name => name.replace(/^.*[\\/]/, '').replace(/\.(srt|vtt|ass|ssa|txt|zip)$/i, '')
+    .replace(/[._ -](zh|en|chs|cht|eng|chi)([-_](hans|hant|cn|tw|hk|zh|en|us|gb))?$/i, '').replace(/[_\s]+/g, ' ').trim())
+    .filter(title => /[\p{L}\d]/u.test(title) && !title.includes('\ufffd'))
+  return titles.find(isChinese) ?? titles[0] ?? '导入的字幕'
+}
+
 /** 可以一次选好几个：中英两份、压缩包、拆开的上下集。返回 null 表示用户取消。 */
 export async function importFromPhone(): Promise<Imported | null> {
   let picked: Awaited<ReturnType<typeof files.importFiles>>
@@ -180,6 +208,5 @@ export async function importFromPhone(): Promise<Imported | null> {
     throw new AppError('EMPTY', archive ? 'RAR 和 7Z 打不开，请先解压，或换成 ZIP。'
       : found.length ? '这个文件里没有读到字幕。支持 SRT、VTT、ASS。' : '压缩包里没有字幕文件。')
   }
-  const title = (picked.length === 1 ? picked[0]!.name : good[0]!.name).replace(/^.*[\\/]/, '').replace(/\.(srt|vtt|ass|ssa|txt|zip)$/i, '')
-  return buildTrack(title, good.map(g => g.part), skipped)
+  return buildTrack(titleFrom([...picked.length === 1 ? [picked[0]!.name] : [], ...good.map(g => g.name)]), good.map(g => g.part), skipped)
 }

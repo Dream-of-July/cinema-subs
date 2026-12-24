@@ -331,32 +331,47 @@ function displayWidth(char: string): number {
   return wide ? 1 : 0.5
 }
 
-export function splitForDisplay(text: string, maxCharsPerLine: number, maxLines: number): string {
-  const chars = [...text.replace(/\r\n?/g, '\n')]
-  const lines: string[] = []
-  let start = 0
-  for (let line = 1; line < maxLines && start < chars.length; line++) {
-    let width = 0
-    let afterPunctuation = start
-    let end = start
-    for (; end < chars.length && chars[end] !== '\n'; end++) {
-      const nextWidth = width + displayWidth(chars[end])
-      if (end > start && nextWidth > maxCharsPerLine) break
-      width = nextWidth
-      if (/[，。！？、；：,.!?;:\s]/u.test(chars[end])) afterPunctuation = end + 1
+/** 行首不能放的：收尾标点，和离不开前一个字的虚词 */
+const NOT_FIRST = /[，。！？、；：…）」』”’》】,.!?;:)\]%]/u
+const CLINGS = /[的了吗呢吧啊呀着过们地得]/u
+/** 常见的两字词，尽量不从中间断开 */
+const PAIRS = /什么|怎么|我们|你们|他们|她们|没有|知道|因为|所以|如果|但是|可以|自己|现在|这个|那个|这里|那里|时候|已经|一个|不是|就是|还是|觉得|应该|可能|需要|究竟|到底/u
+
+/** 在 at 前面断开有多别扭。0 是标点后面，最自然 */
+function breakCost(chars: readonly string[], at: number): number {
+  const before = chars[at - 1]!, after = chars[at]!
+  if (NOT_FIRST.test(after) || /[（「『“‘《【(\[]/u.test(before)) return 40
+  if (/[，。！？、；：…,.!?;:]/u.test(before) && !/[\d.,]/.test(after)) return 0
+  if (before === ' ' || after === ' ') return 2
+  if (/[\p{Script=Latin}\d.,'’-]/u.test(before) && /[\p{Script=Latin}\d.,'’-]/u.test(after)) return 100
+  return 4 + (CLINGS.test(after) ? 3 : 0) + (PAIRS.test(before + after) ? 3 : 0)
+}
+
+/**
+ * 月之门的换行：行数最少，各行差不多长，优先断在标点后面。
+ * 比月之门多一条：离标点太远就不迁就它。眼镜一屏可能只有一行，开头两三个字单独占一屏，后面就来不及读。
+ */
+export function balanceLines(text: string, maxCharsPerLine: number): string[] {
+  return text.replace(/\r\n?/g, '\n').split('\n').flatMap(line => {
+    const chars = [...line.trim()], rows: string[] = []
+    let start = 0
+    while (start < chars.length) {
+      const total = chars.slice(start).reduce((sum, char) => sum + displayWidth(char), 0)
+      if (total <= maxCharsPerLine) { rows.push(chars.slice(start).join('')); break }
+      const left = Math.ceil(total / maxCharsPerLine), target = total / left
+      let cut = start + 1, best = Infinity
+      for (let at = start + 1, width = 0; at < chars.length; at++) {
+        width += displayWidth(chars[at - 1]!)
+        if (width > maxCharsPerLine) break
+        // 剩下的多出一行，和断得不自然一样要尽量避免
+        const extra = total - width > (left - 1) * maxCharsPerLine ? 20 : 0
+        const cost = Math.abs(width - target) + breakCost(chars, at) * Math.max(1, target / 10) + extra
+        if (cost < best) { best = cost; cut = at }
+      }
+      rows.push(chars.slice(start, cut).join('').trim())
+      start = cut
+      while (chars[start] === ' ') start++
     }
-    if (end === chars.length) break
-    if (chars[end] === '\n') {
-      lines.push(chars.slice(start, end).join(''))
-      start = end + 1
-    } else {
-      if (afterPunctuation > start) end = afterPunctuation
-      else if (end > start + 1 && /[，。！？、；：,.!?;:）】》]/u.test(chars[end])
-        && displayWidth(chars[end - 1]) + displayWidth(chars[end]) <= maxCharsPerLine) end--
-      lines.push(chars.slice(start, end).join(''))
-      start = end
-    }
-  }
-  lines.push(chars.slice(start).join('').replace(/\n/g, ' '))
-  return lines.join('\n')
+    return rows
+  }).filter(Boolean)
 }

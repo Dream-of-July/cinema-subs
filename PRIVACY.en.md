@@ -1,6 +1,6 @@
 **Cinema Subs Privacy Notice**
 
-Last Updated: 12/23/2026
+Last Updated: 12/24/2026
 
 This Privacy Notice explains how Dream-of-July ("we", "us" or "our") collects, uses, shares and protects personal data when you use Cinema Subs (the "Service"), and how you can exercise your privacy rights.
 
@@ -14,7 +14,7 @@ We process personal data for the purposes described below.
 
 1. To work out where the film is and keep the subtitles in time, we collect and process **ambient sound, which may include your voice and the voices of people nearby (used only for recognition at that moment and never saved by the app)** obtained from the microphone on the glasses or phone, opened when you calibrate, start or resume a film, pick a line or test the microphone, and switched off once calibration is done. The applicable legal basis, where required, is your consent.
 
-2. To search for subtitles, we collect and process the film title and year obtained from what you type. The applicable legal basis, where required, is providing the service you ask for.
+2. To recognise films, search for subtitles and show posters, we collect and process the film title and year obtained from what you type and from the films in your list. The applicable legal basis, where required, is providing the service you ask for.
 
 3. To connect to the recognition and translation services you have signed up for, we collect and process **your service keys (kept in the app's data on your phone and sent only to the service they belong to)** obtained from what you enter. The applicable legal basis, where required, is providing the service you ask for.
 
@@ -90,13 +90,23 @@ We may share personal data with third parties, including service providers, SDK 
 
 - Privacy Policy: N/A
 
+- Recipient: IMDb (when you search for a film, or a film in your list has no poster yet)
+
+- Personal Data Shared: the film title and year, and the IP address that any website visit reveals
+
+- Purpose: recognising the film and fetching its poster
+
+- Third-Party Service or SDK: v3.sg.media-imdb.com, m.media-amazon.com
+
+- Privacy Policy: https://www.imdb.com/privacy
+
 ---
 
 **4. International Data Transfers**
 
 Your personal data is stored in the app's data on your own phone.
 
-Your personal data may be transferred to or processed in the countries where the services you choose operate, including the United States (OpenAI, Anthropic) and China (DeepSeek) for recognising dialogue, translating subtitles and searching for subtitles. Where required by applicable law, we implement appropriate safeguards for international transfers, including encrypted connections. You may contact us for further information about these safeguards.
+Your personal data may be transferred to or processed in the countries where the services you choose operate, including the United States (OpenAI, Anthropic) and China (DeepSeek) for recognising dialogue, translating subtitles, searching for subtitles and recognising films. Where required by applicable law, we implement appropriate safeguards for international transfers, including encrypted connections. You may contact us for further information about these safeguards.
 
 ---
 
