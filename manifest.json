@@ -1,6 +1,6 @@
 {
   "package": "com.qiyue.cinemasubs",
-  "version": "0.5.1+10",
+  "version": "1.0.0+11",
   "name": "@string/app_name",
   "lang": "system",
   "icon": "res/app_icon.png",

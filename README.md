@@ -10,7 +10,9 @@
 
 <sub>由应用代码在电脑上渲染，片名、台词和海报是自己编的。不是真机实拍。</sub>
 
-> **状态：测试版。** 0.2 及更早的版本进过一次真实影院：位置能认出来，但放映中字幕会自己前后挪零点几秒。0.3 改成校准一次就锁定，这个改法只在电脑上用真实音轨模拟过，还没有影院里的验证记录。0.5 的中文搜索、海报和打开影片在真机上试过。
+**[下载 1.0.0 安装包](https://github.com/Dream-of-July/cinema-subs/releases/tag/v1.0.0)**，文件名 `cinema-subs-1.0.0.rpk`。没有上架雷鸟的应用商店，要[自己导入](#安装)。
+
+> **验证到哪里了。** 搜索、海报、打开影片和校准在真机上试过。0.2 及更早的版本进过一次真实影院：位置能认出来，但放映中字幕会自己前后挪零点几秒。0.3 起改成校准一次就锁定，这个改法只在电脑上用真实音轨模拟过，还没有影院里的验证记录。
 
 ## 它能做什么
 
@@ -18,7 +20,7 @@
 - **一句话分屏时好读。** 换行长短均衡，不留两三个字单占一屏；每屏按字数分时间，太短的句子会在后面的空当里多留一会儿。
 - **校准一次，就不再动。** 听几句台词认出位置，再听一会儿把误差收小，然后关掉麦克风，字幕只按时间线往下走。中途进场也能对上。片头广告没有台词可对，会隔一会儿再听。
 - **不准了，点「重新校准」。** 手机和眼镜上都能点。听准之前，字幕照原来的走；一直没听准，也照原来的走，手机上会说一声。
-- **机翻太差，就整部重译。** 识别出逐行机翻的中文，可以用你自己的 Claude、OpenAI 或 DeepSeek 账户，通读全片后重译。译到一半可以停，下次接着译。
+- **机翻太差，就整部重译。** 识别出逐行机翻的中文，可以用你自己的 Claude、OpenAI 或 DeepSeek 账户，通读全片后重译；一句话拆成几行时，会顺着中文语序重新分配。译到一半可以停，下次接着译。
 - **听到哪句，点哪句。** 自动对不上时，从列表里点刚听到的那句。
 - **手机全黑。** 影院模式把手机屏幕变黑，字幕只在眼镜里。
 - **字号、高度、行数、英文原句，都能调。** 差一点点，在眼镜上动一下旋钮，就能提前或推后。
@@ -50,7 +52,15 @@
 
 全文见[隐私政策](PRIVACY.md)（[English](PRIVACY.en.md)）。
 
-## 自己装
+## 安装
+
+1. 把 `cinema-subs-1.0.0.rpk` 下载到手机。
+2. 在 RayNeo AI App 的个人中心打开「开发者模式」。
+3. 进「DevTool › 运行与调试 › 导入 RPK」，选这个文件。
+
+更新也这样装。安装包用的是开发签名，不是商店签名；RayNeo AI App 以后改了开发者模式，步骤可能会变。
+
+## 从源码构建
 
 需要 Node.js 22.18 以上、装了 RayNeo AI App 的手机，以及雷鸟的开发者工具 [`@rayneo/rapp-pack`](https://www.npmjs.com/package/@rayneo/rapp-pack)。
 
@@ -76,7 +86,7 @@ npm run check
 
 ## English
 
-Chinese subtitles in your RayNeo glasses, for English-language films at the cinema. The app listens to a few lines of dialogue, works out where the film is, then switches the microphone off and keeps a steady timeline until you ask it to calibrate again. It ships with no film subtitles, needs your own OpenAI key for fast matching, and its interface is in Simplified Chinese only. This is a beta: the calibrate-once behaviour introduced in 0.3 has been simulated on a computer with real audio, with no recorded result from a real cinema yet.
+Chinese subtitles in your RayNeo glasses, for English-language films at the cinema. The app listens to a few lines of dialogue, works out where the film is, then switches the microphone off and keeps a steady timeline until you ask it to calibrate again. It ships with no film subtitles, needs your own OpenAI key for fast matching, and its interface is in Simplified Chinese only. To install, download `cinema-subs-1.0.0.rpk` from [Releases](https://github.com/Dream-of-July/cinema-subs/releases/tag/v1.0.0), turn on developer mode in the RayNeo AI app, and import the file in DevTool. It is not in the RayNeo store. The calibrate-once behaviour introduced in 0.3 has been simulated on a computer with real audio, with no recorded result from a real cinema yet.
 
 ## 许可
 
