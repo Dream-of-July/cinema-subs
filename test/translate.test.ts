@@ -520,7 +520,30 @@ test('the prompt keeps later lines, speakers and answers where they are said and
     return translatedRows(ids)
   }) })
   assert.equal(result.fallbackCount, 0)
-  assert.match(system, /不要把后一行的内容挪到前一行/)
+  assert.match(system, /同一句话拆成的几行，可以在这几行之间重新分配文字/)
+  assert.match(system, /后面另一句话的内容不要提前/)
+  assert.match(system, /换行处不加省略号/)
+  assert.match(system, /默认用「你」/)
   assert.match(system, /不跨说话人或问答边界调换内容/)
   assert.match(system, /编号 3、5 的前面有明显停顿/)
+})
+
+test('ellipses that only join a split sentence are dropped, real ones stay', async () => {
+  const said = [
+    ['We rowed past the pier...', '我们划过码头……', '我们划过码头'],
+    ['...and saw the lamp.', '……看见了那盏灯。', '看见了那盏灯'],
+    ['If the fog lifts…', '如果雾散了...', '如果雾散了'],
+    ['we can go.', '我们就能走', '我们就能走'],
+    ['I thought...', '我以为……', '我以为……'],
+    ['Never mind.', '……算了', '……算了'],
+    ['He was...', '他当时……', '他当时……'],
+    ['...asleep.', '……睡着了', '……睡着了'],
+    ['Wait...', '……', '……'],
+    ['...', '……', '……'],
+  ]
+  // The seventh and eighth lines are split by a real silence
+  const cues = said.map(([en], i) => ({ start: i * 1000 + (i > 6 ? 4000 : 0), end: i * 1000 + 900 + (i > 6 ? 4000 : 0), en }))
+  const result = await translateCues(cues, ctx, cfg, { fetch: scripted((_, __, ids) => ids.length
+    ? completion(ids.map(id => `${id}|${said[id - 1][1]}`).join('\n')) : completion(JSON.stringify(plan))) })
+  assert.deepEqual(result.map(cue => cue.zh), said.map(line => line[2]))
 })
