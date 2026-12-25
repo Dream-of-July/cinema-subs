@@ -1,5 +1,7 @@
 import { quietAbort } from './requestDeadline.ts'
-import { parseSubtitles } from './subtitle.ts'
+import { mergeVersions, type Merged } from './consensus.ts'
+import { LANGUAGES, sameSpeech, SHOWN, SPOKEN, type Lang } from './language.ts'
+import { estimateShift, parseSubtitles, shiftCues } from './subtitle.ts'
 import { AppError, type FetchLike } from './types.ts'
 
 type Subtitle = ReturnType<typeof parseSubtitles>[number]
@@ -22,7 +24,8 @@ interface Links { en?: string; zh?: string; zhTw?: string }
 interface Pair { en: Subtitle[]; zh: Subtitle[]; zhIsTraditional: boolean }
 
 type SetTimer = (callback: () => void, ms: number) => () => void
-export interface AutoPickOptions {
+interface Languages { from?: Lang; to?: Lang }
+export interface AutoPickOptions extends Languages {
   /** Left out: the year in the query, or this year. An explicit undefined searches every year. */
   year?: number
   pause?: () => Promise<void>
@@ -31,8 +34,12 @@ export interface AutoPickOptions {
 
 interface Selection {
   match: LibraryMatch
-  en: Subtitle[]
+  en: Merged['cues']
   zh: Subtitle[]
+  human: boolean
+  independent: number
+  fixed: number
+  doubtful: number
   alternatives: LibraryMatch[]
   verified: boolean
   agreeing: number
@@ -255,7 +262,7 @@ function titleTokens(text: string): string[] {
 }
 
 /** Without a third argument the year comes from the query. An explicit undefined lifts the limit. */
-export function rankMatches(query: string, matches: readonly LibraryMatch[], ...limit: [year?: number]): LibraryMatch[] {
+export function rankMatches(query: string, matches: readonly LibraryMatch[], ...limit: [year?: number, from?: Lang]): LibraryMatch[] {
   const queryYear = namedYear(query)
   const year = limit.length ? limit[0] : queryYear?.year
   // A bare number other than the requested year is part of the title, as in "Blade Runner 2049".
@@ -275,7 +282,7 @@ export function rankMatches(query: string, matches: readonly LibraryMatch[], ...
     const anotherSequel = tokens.some(word => /^\d+$/.test(word) && !wanted.includes(word))
     const votes = (match as RatedMatch)[rating] ?? 0
     const score = (year === undefined ? 0 : releaseYear === year ? 50 : releaseYear === undefined ? 0 : 25)
-      + (/^(?:english|en|eng)$/i.test(match.sourceLanguage) ? 18 : 0)
+      + (LANGUAGES[limit[1] ?? SPOKEN].source.test(match.sourceLanguage) ? 18 : 0)
       + Math.min(match.sizeKb, 160) / 12 + Math.log1p(match.downloads) + votes * 5
       - Math.max(0, tokens.length - wanted.length)
     const { year: _, ...rest } = match
@@ -346,8 +353,8 @@ export async function searchLibrary(query: string, fetch: FetchLike): Promise<Li
   return rankMatches(query, await search(query, fetch, { setTimer: defaultTimer }))
 }
 
-function readLinks(html: string): { links: Links; recognized: boolean } {
-  const links: Links = {}
+function downloads(html: string) {
+  const urls = new Map<string, string>()
   let recognized = false
   for (const token of htmlTokens(html)) {
     if ('text' in token || token.close || token.tag !== 'a' && token.tag !== 'button') continue
@@ -357,25 +364,41 @@ function readLinks(html: string): { links: Links; recognized: boolean } {
       continue
     }
     const id = attrs.id?.toLowerCase()
-    if (id?.startsWith('download_')) recognized = true
-    const key = id === 'download_en' ? 'en' : id === 'download_zh-cn' ? 'zh' : id === 'download_zh-tw' ? 'zhTw' : undefined
-    if (key) {
+    if (id?.startsWith('download_')) {
+      recognized = true
       const url = siteUrl(attrs.href, 'srt')
-      if (url) links[key] ??= url
+      const code = id.slice('download_'.length)
+      if (url && !urls.has(code)) urls.set(code, url)
     }
   }
-  return { links, recognized }
+  return { urls, recognized }
+}
+
+function readLinks(html: string, { from = SPOKEN, to = SHOWN }: Languages = {}) {
+  const { urls, recognized } = downloads(html)
+  const first = (lang: Lang) => LANGUAGES[lang].site.map(code => urls.get(code.toLowerCase())).find(Boolean)
+  const en = first(from)
+  const zh = first(to)
+  const traditional = urls.get(LANGUAGES['zh-Hant'].site[0].toLowerCase())
+  return { en, zh, traditional, recognized }
 }
 
 export function parseLinks(html: string): Links {
-  return readLinks(html).links
+  const { urls } = downloads(html)
+  const links: Links = {}
+  const en = urls.get(LANGUAGES[SPOKEN].site[0].toLowerCase())
+  const [zh, zhTw] = LANGUAGES[SHOWN].site.map(code => urls.get(code.toLowerCase()))
+  if (en) links.en = en
+  if (zh) links.zh = zh
+  if (zhTw) links.zhTw = zhTw
+  return links
 }
 
-async function getLinks(match: LibraryMatch, fetch: FetchLike, scope: RequestScope): Promise<Links> {
+async function getLinks(match: LibraryMatch, fetch: FetchLike, scope: RequestScope, languages: Languages) {
   const url = siteUrl(match.page, 'html')
   if (!url) throw notFound()
-  const { links, recognized } = readLinks(await requestText(url, fetch, scope))
-  if (!recognized) throw serviceError()
+  const links = readLinks(await requestText(url, fetch, scope), languages)
+  if (!links.recognized) throw serviceError()
   return links
 }
 
@@ -386,13 +409,17 @@ async function download(url: string, fetch: FetchLike, scope: RequestScope): Pro
   return subtitles
 }
 
-export async function fetchPair(match: LibraryMatch, fetch: FetchLike): Promise<Pair> {
+export async function fetchPair(match: LibraryMatch, fetch: FetchLike, languages: Languages = {}): Promise<Pair> {
   const scope = { setTimer: defaultTimer }
-  const links = await getLinks(match, fetch, scope)
+  const links = await getLinks(match, fetch, scope, languages)
   if (!links.en) throw notFound()
-  const zhUrl = links.zh ?? links.zhTw
+  if (sameSpeech(languages.from ?? SPOKEN, languages.to ?? SHOWN)) {
+    const en = await download(links.en, fetch, scope)
+    return { en, zh: en.map(cue => ({ ...cue })), zhIsTraditional: links.en === links.traditional }
+  }
+  const zhUrl = links.zh
   const [en, zh] = await Promise.all([download(links.en, fetch, scope), zhUrl ? download(zhUrl, fetch, scope) : []])
-  return { en, zh, zhIsTraditional: !!links.zhTw && !links.zh }
+  return { en, zh, zhIsTraditional: !!zhUrl && zhUrl === links.traditional }
 }
 
 function quality(subs: Subtitles) {
@@ -400,7 +427,7 @@ function quality(subs: Subtitles) {
   let previousStart = -1
   let previousText = ''
   let run = 0
-  let longestRun = 0
+  let stuck = false
   let duplicates = 0
   let anomalies = 0
   const seen = new Set<string>()
@@ -409,7 +436,8 @@ function quality(subs: Subtitles) {
     if (seen.has(text)) duplicates++
     seen.add(text)
     run = text === previousText ? run + 1 : 1
-    longestRun = Math.max(longestRun, run)
+    // Stuck recognition repeats one line. A short word shouted a few times over is real dialogue.
+    if (run > (text.length <= 12 ? 10 : 5)) stuck = true
     previousText = text
     if (cue.start < previousStart || cue.start < 0 || cue.end <= cue.start
       || Math.min(cue.end, lastMs) - cue.start > toleranceMs) anomalies++
@@ -417,7 +445,7 @@ function quality(subs: Subtitles) {
     lastMs = Math.max(lastMs, cue.end)
   }
   const repeated = duplicates / Math.max(1, subs.length)
-  const degraded = longestRun > 5 || repeated > 0.35 || anomalies / Math.max(1, subs.length) > 0.12
+  const degraded = stuck || repeated > 0.35 || anomalies / Math.max(1, subs.length) > 0.12
   return { cues: subs.length, lastMs, repeated, degraded }
 }
 
@@ -453,7 +481,7 @@ function* indexDialogue(subs: Subtitles): Steps<DialogueIndex> {
   let previousEnd = 0
   let processed = 0
   for (const { text, start, end } of subs) {
-    const line = words(text.replace(/['’]/g, ''))
+    const line = words(text.replace(/['’]/g, '').replace(/([\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}ー])/gu, ' $1 '))
     signature.push(`${start},${end},${line}`)
     if (start - previousEnd > 10_000) recent.length = 0
     previousEnd = end
@@ -560,7 +588,7 @@ function duration(subs: Subtitles, lastMs: number): number {
   return subs.length ? lastMs - subs[0].start : 0
 }
 
-function selectGroups<T>(list: readonly T[], comparisons: TimelineComparison[][], lengths: number[]): TimelineChoice<T> {
+function selectGroups<T>(list: readonly T[], comparisons: TimelineComparison[][], lengths: number[], eligible: (item: T) => boolean = () => true): TimelineChoice<T> {
   const visited = new Set<number>()
   let film: number[] = []
   let timeline: number[] = []
@@ -577,13 +605,15 @@ function selectGroups<T>(list: readonly T[], comparisons: TimelineComparison[][]
         group.push(j)
       }
     }
+    if (!group.some(index => eligible(list[index]))) continue
     if (group.length > film.length || group.length === film.length && length(group) > length(film)) film = group
   }
 
   // The chosen members must agree pairwise. A chain of small differences can drift beyond tolerance.
   function findTimeline(group: number[], remaining: number[]) {
     if (group.length + remaining.length < timeline.length) return
-    if (group.length > timeline.length || group.length === timeline.length && length(group) > length(timeline)) timeline = group
+    if ((group.length > timeline.length || group.length === timeline.length && length(group) > length(timeline))
+      && group.some(index => eligible(list[index]))) timeline = group
     for (let i = 0; i < remaining.length; i++) {
       const next = remaining[i]
       findTimeline([...group, next], remaining.slice(i + 1).filter(index => compare(next, index).sameTimeline))
@@ -652,6 +682,7 @@ export function transferTiming(from: { en: Subtitles; zh: Subtitles }, to: Subti
 interface Candidate {
   match: LibraryMatch
   rank: number
+  original: boolean
   en: Subtitle[]
   zhUrl?: string
   index: DialogueIndex
@@ -664,11 +695,49 @@ function betterCandidate(a: Candidate, b: Candidate): number {
     || a.quality.repeated - b.quality.repeated || a.rank - b.rank
 }
 
+interface Translation {
+  zh: Subtitle[]
+  paired?: Candidate
+}
+
+function* matchTranslation({ zh, paired }: Translation, base: Candidate): Steps<Subtitle[]> {
+  if (zh.length * 2 < base.en.length) return []
+  if (paired) {
+    const mapped = yield* transfer(paired.index, base.index, zh)
+    if (mapped.length && mapped.length * 2 >= base.en.length) return mapped
+  }
+
+  // An ambiguous zero offset also reports matched. Require a distinct peak
+  // on the whole film and in each third on the same corrected clock.
+  const first = base.en[0].start
+  const span = base.quality.lastMs - first
+  for (const rate of frameRates) {
+    yield
+    const scaled = rate === 1 ? zh : zh.map(cue => ({ ...cue,
+      start: Math.round(cue.start * rate), end: Math.round(cue.end * rate) }))
+    const peak = estimateShift(scaled, base.en)
+    if (!peak.clear) continue
+    const mapped = shiftCues(scaled, peak.shiftMs)
+    if (mapped.length * 2 < base.en.length) continue
+    let consistent = true
+    for (let i = 0; i < 3; i++) {
+      yield
+      const inThird = (cue: Subtitle) => cue.start >= first + span * i / 3 && cue.start < first + span * (i + 1) / 3
+      const local = estimateShift(mapped.filter(inThird), base.en.filter(inThird))
+      if (!local.clear || Math.abs(local.shiftMs) > toleranceMs) { consistent = false; break }
+    }
+    if (consistent) return mapped
+  }
+  return []
+}
+
 export async function autoPick(
   query: string, fetch: FetchLike, onProgress?: (text: string) => void, options: AutoPickOptions | number = {},
 ): Promise<Selection> {
   const chosen: AutoPickOptions = typeof options === 'number' ? { year: options } : options
-  const { pause = defaultPause, setTimer = defaultTimer } = chosen
+  const { pause = defaultPause, setTimer = defaultTimer, from = SPOKEN, to = SHOWN } = chosen
+  const same = sameSpeech(from, to)
+  const original = (match: LibraryMatch) => LANGUAGES[from].source.test(match.sourceLanguage)
   const year = 'year' in chosen ? chosen.year : namedYear(query)?.year ?? new Date().getFullYear()
   const deadline = new AbortController()
   const sampling = new AbortController()
@@ -683,60 +752,134 @@ export async function autoPick(
 
   try {
     onProgress?.('正在搜索字幕')
-    const ranked = rankMatches(query, await search(query, fetch, scope), year).filter(match => match.likely)
-    if (!ranked.length) throw notFound()
-    onProgress?.('正在比对英文字幕')
-    const englishFiles = new Map<string, Promise<Pick<Candidate, 'en' | 'index' | 'quality'>>>()
-    const pending = new Map<number, Promise<{ slot: number; candidate?: Candidate }>>()
-    const deferred: { match: LibraryMatch; rank: number; links: Links & { en: string } }[] = []
+    const matches = rankMatches(query, await search(query, fetch, scope), year, from).filter(match => match.likely)
+    if (!matches.length) throw notFound()
+    const target = (match: LibraryMatch) => !same && LANGUAGES[to].source.test(match.sourceLanguage)
+    const originals = matches.filter(target).slice(0, 3)
+    const ranked = matches.filter(match => !target(match)).sort((a, b) => Number(original(b)) - Number(original(a)))
+    onProgress?.('正在比对字幕')
+    const files = new Map<string, Promise<Pick<Candidate, 'en' | 'index' | 'quality'>>>()
+    async function readTrack(match: LibraryMatch, rank: number, url: string, request: RequestScope, zhUrl?: string): Promise<Candidate> {
+      let file = files.get(url)
+      if (!file) {
+        file = (async () => {
+          const en = await download(url, fetch, request)
+          const index = await finishAsync(indexDialogue(en), pause)
+          return { en, index, quality: quality(en) }
+        })()
+        files.set(url, file)
+      }
+      return { match, rank, original: original(match), zhUrl, ...await file }
+    }
+    function failed(error: unknown) {
+      if (!(error instanceof AppError)) throw error
+      failures.add(error.code)
+    }
+
+    const translations: Translation[] = []
+    const fallback: Candidate[] = []
+    async function readTranslation(match: LibraryMatch) {
+      try {
+        const links = await getLinks(match, fetch, scope, chosen)
+        let paired: Candidate | undefined
+        if (links.en) {
+          try {
+            paired = await readTrack(match, matches.indexOf(match), links.en, scope)
+            fallback.push(paired)
+          } catch (error) { failed(error) }
+        }
+        if (!links.zh) return
+        const zh = await download(links.zh, fetch, scope)
+        if (!quality(zh).degraded) translations.push({ zh, paired })
+      } catch (error) { failed(error) }
+    }
+    const checked = new Map<Candidate, Map<Translation, Subtitle[]>>()
+    async function humanFor(base: Candidate) {
+      let results = checked.get(base)
+      if (!results) checked.set(base, results = new Map())
+      for (const item of translations) {
+        let mapped = results.get(item)
+        if (!mapped) {
+          if (deadline.signal.aborted) continue
+          mapped = await finishAsync(matchTranslation(item, base), pause)
+          results.set(item, mapped)
+        }
+        if (mapped.length) return mapped
+      }
+      return []
+    }
+
+    // Members of one timeline group share a clock, so a translation timed to any of them fits the
+    // film. The one with the most lines is often cut too finely to be compared by starts alone.
+    async function humanAmong(items: readonly Candidate[]) {
+      const sound = items.filter(item => !item.quality.degraded)
+      for (const item of sound.length ? sound : items) {
+        const zh = await humanFor(item)
+        if (zh.length) return { item, zh }
+      }
+    }
+
+    const deferred: { match: LibraryMatch; rank: number; en: string; zh?: string }[] = []
     let next = 0
-    async function nextDetails(preferChinese: boolean) {
-      // Reserve the last two English votes for versions with Chinese when possible.
-      let lookAhead = preferChinese ? 4 : 0
+    async function nextDetails(preferTranslation: boolean) {
+      let lookAhead = preferTranslation ? 4 : 0
       while (!sampling.signal.aborted) {
         if ((!lookAhead && deferred.length) || next >= ranked.length) return deferred.shift()
         const rank = next++
         const match = ranked[rank]
-        let links: Links
         try {
-          links = await getLinks(match, fetch, sampleScope)
+          const links = await getLinks(match, fetch, sampleScope, chosen)
           if (!links.en) throw notFound()
-        } catch (error) {
-          if (!(error instanceof AppError)) throw error
-          failures.add(error.code)
-          continue
-        }
-        const details = { match, rank, links: { ...links, en: links.en } }
-        if (!lookAhead || links.zh) return details
-        deferred.push(details)
-        lookAhead--
+          // Automatic simplified machine translations have always excluded TW-only pages.
+          const zh = same || to === 'zh-Hans' && links.zh === links.traditional ? undefined : links.zh
+          const details = { match, rank, en: links.en, zh }
+          if (!lookAhead || zh) return details
+          deferred.push(details)
+          lookAhead--
+        } catch (error) { failed(error) }
       }
     }
+    async function addCandidate(candidate: Candidate) {
+      const duplicate = candidates.find(item => item.index.signature === candidate.index.signature)
+      if (duplicate) {
+        if (candidate.original && !duplicate.original || candidate.original === duplicate.original && !duplicate.zhUrl && candidate.zhUrl) {
+          Object.assign(duplicate, candidate)
+        }
+      } else {
+        const row: TimelineComparison[] = []
+        for (const other of candidates) row.push(await finishAsync(compareIndexed(other.index, candidate.index), pause))
+        comparisons.push(row)
+        candidates.push(candidate)
+      }
+      const requireOriginal = candidates.some(item => item.original)
+      choice = selectGroups(candidates, comparisons, candidates.map(item => duration(item.en, item.quality.lastMs)),
+        item => !requireOriginal || item.original)
+    }
+
+    // Share the two download slots. Target-language originals have their own
+    // quota and can finish under the selection deadline after sampling stops.
+    const pending = new Map<number, Promise<{ slot: number; candidate?: Candidate }>>()
+    let targetIndex = 0
+    let targetPending = false
+    let hasTranslation = false
     function start(slot: number) {
-      if (candidates.length + pending.size >= sampleLimit || sampling.signal.aborted
+      if (pending.has(slot)) return
+      if (slot === 1 && targetIndex < originals.length && !hasTranslation && !deadline.signal.aborted) {
+        if (translations.length && !choice.group.length && pending.size) return
+        targetPending = true
+        pending.set(slot, readTranslation(originals[targetIndex++]).then(() => ({ slot })))
+        return
+      }
+      const reserved = candidates.length + pending.size - Number(targetPending)
+      if (reserved >= sampleLimit || sampling.signal.aborted
         || next >= ranked.length && !deferred.length) return
-      const preferChinese = candidates.length + pending.size >= sampleLimit - 2
+      const preferTranslation = !same && !hasTranslation && reserved >= sampleLimit - 2
         && !choice.candidates.some(item => item.zhUrl)
       const read = async (): Promise<Candidate | undefined> => {
         try {
-          const details = await nextDetails(preferChinese)
-          if (!details) return
-          const { match, rank, links } = details
-          const enUrl = links.en
-          let file = englishFiles.get(enUrl)
-          if (!file) {
-            file = (async () => {
-              const en = await download(enUrl, fetch, sampleScope)
-              const index = await finishAsync(indexDialogue(en), pause)
-              return { en, index, quality: quality(en) }
-            })()
-            englishFiles.set(enUrl, file)
-          }
-          return { match, rank, zhUrl: links.zh, ...await file }
-        } catch (error) {
-          if (error instanceof AppError) failures.add(error.code)
-          else throw error
-        }
+          const details = await nextDetails(preferTranslation)
+          if (details) return await readTrack(details.match, details.rank, details.en, sampleScope, details.zh)
+        } catch (error) { failed(error) }
       }
       pending.set(slot, read().then(candidate => ({ slot, candidate })))
     }
@@ -745,36 +888,36 @@ export async function autoPick(
     while (pending.size) {
       const { slot, candidate } = await Promise.race(pending.values())
       pending.delete(slot)
-      if (candidate) {
-        const duplicate = candidates.find(item => item.index.signature === candidate.index.signature)
-        if (duplicate) {
-          if (!duplicate.zhUrl && candidate.zhUrl) Object.assign(duplicate, candidate)
-        } else {
-          const row: TimelineComparison[] = []
-          for (const other of candidates) row.push(await finishAsync(compareIndexed(other.index, candidate.index), pause))
-          comparisons.push(row)
-          candidates.push(candidate)
-        }
-        choice = selectGroups(candidates, comparisons, candidates.map(item => duration(item.en, item.quality.lastMs)))
-        if (candidates.length === sampleLimit || choice.group.length >= 4 && choice.candidates.some(item => item.zhUrl)) break
-      }
+      if (slot === 1) targetPending = false
+      if (candidate && !sampling.signal.aborted) await addCandidate(candidate)
+      const votes = choice.group.filter(item => item.original).sort(betterCandidate)
+      hasTranslation = translations.length > 0
+        && !!await humanAmong(votes.length ? votes : [...choice.group].sort(betterCandidate))
+      if (candidates.length === sampleLimit || votes.length >= 4 && (same || hasTranslation
+        || choice.candidates.some(item => item.zhUrl))) quietAbort(sampling)
       start(slot)
+      start(1 - slot)
     }
     quietAbort(sampling)
-    await Promise.all(pending.values())
+    if (!candidates.some(item => item.original)) {
+      for (const item of fallback) await addCandidate(item)
+    }
     if (!choice.group.length) {
       if (failures.has('SERVICE')) throw serviceError()
       if (failures.has('NETWORK')) throw networkError()
       throw notFound()
     }
 
-    onProgress?.('正在配对中文字幕')
+    onProgress?.('正在配对译文')
     const group = [...choice.group].sort(betterCandidate)
-    let selected = group[0]
-    let zh: Subtitle[] = []
+    const originalsInGroup = group.filter(item => item.original)
+    const ready = same ? undefined : await humanAmong(originalsInGroup.length ? originalsInGroup : group)
+    let selected = ready?.item ?? originalsInGroup[0] ?? group[0]
+    let zh = ready?.zh ?? []
+    const human = same || !!ready
     const sources = [...group, ...choice.candidates.filter(item => !group.includes(item)).sort(betterCandidate)]
       .filter(item => item.zhUrl)
-    for (let start = 0; start < sources.length && !zh.length && !deadline.signal.aborted; start += 2) {
+    for (let start = 0; !human && start < sources.length && !zh.length && !deadline.signal.aborted; start += 2) {
       const results = await Promise.all(sources.slice(start, start + 2).map(async item => {
         let chinese: Subtitle[]
         try {
@@ -784,18 +927,35 @@ export async function autoPick(
           throw error
         }
         if (quality(chinese).degraded) return undefined
-        if (group.includes(item) && (selected.quality.degraded || !item.quality.degraded)) return { item, chinese }
+        if (group.includes(item) && (!selected.original || item.original)
+          && (selected.quality.degraded || !item.quality.degraded)) return { item, chinese }
         return { item: selected, chinese: await finishAsync(transfer(item.index, selected.index, chinese), pause) }
       }))
       const usable = results.find(result => result?.chinese.length)
       if (usable) ({ item: selected, chinese: zh } = usable)
     }
+    const witnesses = choice.candidates.filter(item => item !== selected && item.original)
+    // The pure generator yields frequently even on a fast device. Coalesce
+    // cheap steps so hundreds of timer callbacks don't eat the selection budget.
+    const steps = mergeVersions({ cues: selected.en }, witnesses.map(item => ({ cues: item.en })))
+    let merged: Merged = { cues: selected.en, independent: 1, changed: 0, added: 0, doubtful: 0 }
+    let lastPause = Date.now()
+    while (!deadline.signal.aborted) {
+      const step = steps.next()
+      if (step.done) { merged = step.value; break }
+      if (Date.now() - lastPause >= 5) {
+        await pause()
+        lastPause = Date.now()
+      }
+    }
+    if (same) zh = merged.cues.map(cue => ({ ...cue, ...(cue.alt && { alt: [...cue.alt] }) }))
     const agreeing = choice.group.length
     const steady = agreeing > 1 && agreeing * 2 >= choice.candidates.length
     const note = steady ? `${agreeing} 份字幕互相吻合`
       : agreeing > 1 ? '各版本有剪断，放映中会经常听台词核对'
       : choice.candidates.length > 1 ? '未找到时间轴一致的字幕' : '只找到 1 份，未能核对'
-    return { match: selected.match, en: selected.en, zh, alternatives: choice.candidates
+    return { match: selected.match, en: merged.cues, zh, human, independent: merged.independent,
+      fixed: merged.changed + merged.added, doubtful: merged.doubtful, alternatives: choice.candidates
       .filter(item => item !== selected).map(item => item.match), verified: agreeing > 1, agreeing, steady, note }
   } finally {
     quietAbort(sampling)

@@ -60,7 +60,8 @@ G.__pcm = (bytes: Uint8Array) => { {
 } }
 export const speechRecognition = {
   capabilities: async () => ({available: G.__asr !== 'none', streaming: !!G.__stream, maxDurationMs: 20000, defaultSource: 'phone', sources: ['phone', 'glasses']}),
-  start: async () => {
+  start: async (options?: unknown) => {
+    G.__asr_options = options
     if (G.__asr === 'broken') throw new Error('host refused')
     if (G.__asr === 'hang') await new Promise(() => {})
     if (current || streaming) { G.__conflicts = (G.__conflicts ?? 0) + 1; throw {code: 'BUSY'} }

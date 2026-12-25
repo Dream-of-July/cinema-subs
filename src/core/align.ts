@@ -1,4 +1,4 @@
-import { cleanEnglish } from './subtitle.ts'
+import { cleanEnglish, cleanLegacyEnglish, dialogueWords } from './subtitle.ts'
 import type { Heard, Track } from './types.ts'
 
 export interface AlignResult {
@@ -120,8 +120,8 @@ function underThousand(tokens: string[], start: number): [number, number] | unde
   return rest ? [first * 100 + rest[0], rest[1]] : [first * 100, afterScale]
 }
 
-function normalize(text: string): string[] {
-  const tokens = cleanEnglish(text).toLowerCase()
+function englishWords(text: string): string[] {
+  const tokens = cleanLegacyEnglish(text).toLowerCase()
     .replace(/[‘’]/g, "'")
     .replace(/\b\d{1,3}(?:,\d{3})+\b/g, number => number.replace(/,/g, ''))
     .replace(/[a-z]+(?:'[a-z]+)?/g, word => Object.prototype.hasOwnProperty.call(contractions, word)
@@ -149,6 +149,11 @@ function normalize(text: string): string[] {
   return result
 }
 
+function bigrams(text: string): string[] {
+  const chars = [...dialogueWords(cleanEnglish(text)).join('')]
+  return chars.slice(1).map((char, i) => chars[i] + char)
+}
+
 function agree(a: number, b: number): boolean {
   return Math.abs(a - b) < AGREEMENT_MS
 }
@@ -160,6 +165,8 @@ function median(values: number[]): number {
 }
 
 export class AutoAligner {
+  private readonly tokenize: (text: string) => string[]
+  private readonly compact: boolean
   private readonly words: IndexedWord[] = []
   private readonly index = new Map<string, number[]>()
   private readonly expectedOffsetMs: number | undefined
@@ -174,11 +181,15 @@ export class AutoAligner {
   private clipLock?: ClipConsensus
 
   constructor(track: Track, options: AlignOptions = {}) {
+    const from = track.from ?? 'en'
+    this.compact = from === 'ja' || from === 'zh-Hans' || from === 'zh-Hant'
+    this.tokenize = from === 'en' ? englishWords : this.compact ? bigrams
+      : text => dialogueWords(cleanEnglish(text), from === 'fr' || from === 'it')
     this.expectedOffsetMs = options.expectedOffsetMs
     const cues = track.cues.filter(cue => cue.en).sort((a, b) => a.start - b.start)
     for (const cue of cues) {
       const cueText = cue.en!
-      const tokens = normalize(cueText)
+      const tokens = this.tokenize(cueText)
       for (let i = 0; i < tokens.length; i++) {
         const time = cue.start + (cue.end - cue.start) * (i + 1) / tokens.length
         this.words.push({ text: tokens[i], time, cueText })
@@ -256,7 +267,8 @@ export class AutoAligner {
     const [best] = matches
     const consensus = this.consensus(this.recent, segment, prior)
     if (consensus) return this.lock(consensus)
-    if (best.words >= 6 && best.confidence >= 0.75
+    // Adjacent bigrams share a character. Wait for independent agreement from another phrase.
+    if (!this.compact && best.words >= 6 && best.confidence >= 0.75
       && best.confidence - Math.max(...matches.slice(1).map(match => match.confidence)) >= 0.12) {
       return this.lock([best])
     }
@@ -275,8 +287,8 @@ export class AutoAligner {
    */
   peek(text: string, at: number, before = ''): { offsetMs: number; matchedText: string } | undefined {
     if (!Number.isFinite(at)) return
-    const fresh = normalize(text)
-    const all = [...normalize(before), ...fresh]
+    const fresh = this.tokenize(text)
+    const all = [...this.tokenize(before), ...fresh]
     // Misheard words at the front would drag down the ones after them, so the latest few also get a try alone.
     for (const size of PEEK_WINDOWS) {
       const words = all.slice(-size)
@@ -290,6 +302,7 @@ export class AutoAligner {
     const [best, ...others] = this.findMatches({ id: '', text: '', at, isFinal: false }, undefined, words)
     if (!best) return
     const lead = best.confidence - Math.max(0, ...others.map(match => match.confidence))
+    if (this.compact && best.words < 10) return
     if (!PEEK_RULES.some(([count, sure, ahead]) => best.words >= count && best.confidence >= sure && lead >= ahead)) return
     if (!words.slice(-2).includes(this.words[best.end].text)) return
     if (fresh < words.length) {
@@ -301,7 +314,7 @@ export class AutoAligner {
 
   private feedClip(heard: Heard, clip: NonNullable<Heard['clip']>): AlignResult {
     if (!Number.isFinite(clip.start) || !Number.isFinite(clip.end) || clip.end < clip.start) return this.clipResult
-    const words = normalize(heard.text)
+    const words = this.tokenize(heard.text)
     // A common short phrase can have equally good occurrences outside the
     // match budget. Keep listening without treating the retained subset as unique.
     if (words.length <= 3 && (this.index.get(words.join(' '))?.length ?? 0) > MAX_ALTERNATIVES) {
@@ -453,9 +466,9 @@ export class AutoAligner {
     return best.matches
   }
 
-  private findMatches(heard: Heard, prior: number | undefined, words = normalize(heard.text)): WindowMatch[] {
+  private findMatches(heard: Heard, prior: number | undefined, words = this.tokenize(heard.text)): WindowMatch[] {
     const query = words.slice(-MAX_QUERY_WORDS)
-    if (query.length < 2) return []
+    if (query.length < (this.compact ? 5 : 2)) return []
     const votes = new Map<number, number>()
     for (let i = 0; i < query.length; i++) {
       let key = query[i]
@@ -548,7 +561,7 @@ export class AutoAligner {
     for (let col = 1; col < columns; col++) {
       const confidence = 1 - prev.cost[col] / totalWeight
       const words = prev.count[col]
-      if (confidence < 0.61 || words < 2) continue
+      if (confidence < 0.61 || words < (this.compact ? 5 : 2)) continue
       const end = prev.end[col]
       const existing = endpoints.get(end)
       if (existing && (existing.confidence > confidence

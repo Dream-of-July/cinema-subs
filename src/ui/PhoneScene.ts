@@ -5,6 +5,7 @@ import {
 import type {CinemaApp, PageName, Tone} from '../app/cinema.ts'
 import {CANVAS, ENGLISH_SIZE, englishHeight, formatTime} from '../app/caption.ts'
 import {PROVIDERS} from '../app/settings.ts'
+import {called, LANGS, LANGUAGES} from '../core/language.ts'
 
 /** 只有正在发生的东西用绿色：字幕、已放过的部分、校准 */
 const C = {
@@ -25,10 +26,13 @@ const label = state(274), beside = state(262), mid = state(258), says = state(24
 /** 放映页各块高度固定，剩下的空当放在中间，三个圆钮就落在拇指底下 */
 const slack = state(16)
 const sheet = state(360), lift = state(-20), more = state(false), asking = state(false), translateAsk = state(false)
+/** 语言页正在选哪一个 */
+const shownSide = state(true)
+const languages = state(LANGS)
 const scroll = scrollController()
 const field = textFieldController()
-const TITLES: Record<PageName, string> = {home: '影院字幕', play: '', display: '字幕样式', service: '识别与翻译', check: '高级', find: '选台词'}
-const BACK: Record<PageName, PageName> = {home: 'home', play: 'home', display: 'home', service: 'home', check: 'service', find: 'play'}
+const TITLES: Record<PageName, string> = {home: '影院字幕', play: '', display: '字幕样式', service: '识别与翻译', check: '高级', find: '选台词', language: '语言'}
+const BACK: Record<PageName, PageName> = {home: 'home', play: 'home', display: 'home', service: 'home', check: 'service', find: 'play', language: 'home'}
 const TONES: Record<Tone, string> = {idle: '@icons/wave-s.png', listen: '@icons/wave-g.png', good: '@icons/check-g.png', warn: '@icons/warn-o.png'}
 
 /** 眼镜画面按比例缩小画在手机上，读的是同一份文字 */
@@ -52,7 +56,7 @@ function fit(): void {
 /** 面板有多少行就多高，太多了才滚动 */
 function openMore(): void {
   const p = app.phone, matches = p.matches.get().length
-  const rows = [p.shift.get() && p.locked.get() && p.hasEn.get(), p.trim.get(), p.hasEn.get(), p.hasEn.get() && !p.playing.get() && p.begun.get(), true, !p.translating.get() && (p.needsZh.get() || p.partial.get() || p.machine.get()), p.removable.get(), matches].filter(Boolean).length
+  const rows = [p.shift.get() && p.locked.get() && p.hasEn.get(), p.trim.get(), p.hasEn.get(), p.hasEn.get() && !p.playing.get() && p.begun.get(), true, !p.translating.get() && (p.needsZh.get() || p.partial.get() || p.machine.get() || p.another.get()), p.removable.get(), matches].filter(Boolean).length
   sheet.set(Math.min(height.get() - 160, rows * 52 + matches * TAP + (p.translating.get() ? 76 : 0) + (p.playing.get() && p.paced.get() ? 60 : 0) + (p.source.get() ? 48 : 0) + 28))
   more.set(true)
 }
@@ -123,6 +127,7 @@ export class PhoneScene extends UIScene {
           p.page.get() === 'service' ? Service() : Space(0),
           p.page.get() === 'check' ? Check() : Space(0),
           p.page.get() === 'find' ? Find() : Space(0),
+          p.page.get() === 'language' ? Languages() : Space(0),
           p.busy.get() || p.error.get() ? Space(110) : Space(0),
         ]).style({width, padding: PAD}),
       ]).style({width: Dimension.percent(1), height: Dimension.percent(1)}),
@@ -130,8 +135,8 @@ export class PhoneScene extends UIScene {
       more.get() && !p.dark.get() ? More() : Space(0),
       !p.dark.get() && (p.busy.get() || p.error.get()) ? Notice() : Space(0),
       p.darkAsk.get() ? Ask('@icons/lock-w.png', '别让手机锁屏', '锁屏后听不到影片，字幕也可能停住。先到「设置 › 显示与亮度 › 自动锁定」，选「永不」。', '进入影院模式', () => app.confirmDark(), () => p.darkAsk.set(false)) : Space(0),
-      translateAsk.get() ? Ask('@icons/translate-w.png', '翻译成中文', '要几分钟，进场前译好。费用记在你自己的翻译账户上，译好的部分不会重译。', '开始翻译', () => { translateAsk.set(false); void app.translateTrack() }, () => translateAsk.set(false)) : Space(0),
-      asking.get() ? Ask('@icons/trash-w.png', '删除这部影片？', '字幕和译好的中文都会删掉，不能恢复。', '删除', () => { asking.set(false); void app.remove() }, () => asking.set(false), C.red, C.text) : Space(0),
+      translateAsk.get() ? Ask('@icons/translate-w.png', p.translateTo, '要几分钟，进场前译好。费用记在你自己的翻译账户上，译好的部分不会重译。', '开始翻译', () => { translateAsk.set(false); void app.translateTrack() }, () => translateAsk.set(false)) : Space(0),
+      asking.get() ? Ask('@icons/trash-w.png', '删除这部影片？', '字幕和译文都会删掉，不能恢复。', '删除', () => { asking.set(false); void app.remove() }, () => asking.set(false), C.red, C.text) : Space(0),
       p.dark.get() ? DarkCover() : Space(0),
     ]).style({width: Dimension.percent(1), height: Dimension.percent(1), backgroundColor: C.bg})
   }
@@ -187,7 +192,7 @@ function Notice(): UI {
 }
 
 /** 只有不能撤销、要花钱、或者会让校准断掉的事才问一句 */
-function Ask(res: string, title: string, body: string, yes: string, act: () => void, close: () => void, back = C.text, ink = C.bg): UI {
+function Ask(res: string, title: Str, body: string, yes: string, act: () => void, close: () => void, back = C.text, ink = C.bg): UI {
   return Stack({gravity: 'bottomCenter'}, [
     Column({}, []).style({width, height, backgroundColor: C.bg, opacity: 0.7}).onClick(close),
     Column({align: 'center'}, [
@@ -226,6 +231,8 @@ function Home(): UI {
     p.entries.get().length ? Films() : Empty(),
     Space(20),
     Column({}, [
+      Link('@icons/globe-w.png', p.languages, () => go('language')),
+      Rule(),
       Link('@icons/type-w.png', '字幕样式', () => go('display')),
       Rule(),
       p.earReady.get()
@@ -233,6 +240,28 @@ function Home(): UI {
         : Row({align: 'center'}, [Icon('@icons/tune-w.png'), Space(12), Words('识别与翻译', 17, C.text, tag, 1), Icon('@icons/warn-o.png', 20), Space(6), Words('没填密钥', 15, C.orange, state(66), 1)])
           .style({width: inner, height: 52, padding: side, focusable: true}).onClick(() => go('service')),
     ]).style({width: inner, backgroundColor: C.group, borderRadius: 12}),
+  ])
+}
+
+/** 影片说什么、字幕看什么。两份名单一样，用同一张表切着选 */
+function Languages(): UI {
+  const p = app.phone
+  return Column({}, [
+    Row({}, [
+      shownSide.get() ? On('字幕', half) : Off('字幕', () => shownSide.set(true), half),
+      shownSide.get() ? Off('影片', () => shownSide.set(false), half) : On('影片', half),
+    ]).style(bar),
+    Space(12),
+    Column({}, [ForEach(languages, (lang, i) => {
+      Column({}, [
+      i ? Rule(PAD) : Space(0),
+      Row({align: 'center'}, [
+        Words(LANGUAGES[lang].label, 17, C.text, label, 1), Space(12),
+        (shownSide.get() ? p.to.get() : p.from.get()) === lang ? Icon('@icons/tick-g.png') : Space(24),
+      ]).style({width: inner, height: 52, padding: side, focusable: true}).onClick(() => app.chooseLanguage(shownSide.get() ? {to: lang} : {from: lang})),
+      ])
+    }, lang => lang)]).style({width: inner, backgroundColor: C.group, borderRadius: 12}),
+    Note('之后找的、导入的影片按这里来。已有的影片可以在「更多」里另译一份。'),
   ])
 }
 
@@ -312,9 +341,9 @@ function Films(): UI {
             Words(e.year ? `${e.title}（${e.year}）` : e.title, 17, C.text, says, 1),
             Space(4),
             Row({align: 'center'}, [
-              Text({str: long(e.durationMs)}).style({fontSize: 13, textColor: C.dim}),
+              Text({str: e.to ? `${long(e.durationMs)}　${LANGUAGES[e.to].label}` : long(e.durationMs)}).style({fontSize: 13, textColor: C.dim}),
               e.partial || !e.hasZh || e.zhMachine
-                ? Row({align: 'center'}, [Space(10), Icon('@icons/translate-o.png', 16), Space(4), Text({str: e.partial ? '没译完' : e.hasZh ? '机翻' : '没有中文'}).style({fontSize: 13, textColor: C.orange})])
+                ? Row({align: 'center'}, [Space(10), Icon('@icons/translate-o.png', 16), Space(4), Text({str: e.partial ? '没译完' : e.hasZh ? '机翻' : `没有${called(e.to)}`}).style({fontSize: 13, textColor: C.orange})])
                 : Space(0),
               e.hasEn ? Space(0) : Row({align: 'center'}, [Space(10), Icon('@icons/nowave-o.png', 16), Space(4), Text({str: '不能校准'}).style({fontSize: 13, textColor: C.orange})]),
             ]),
@@ -323,7 +352,7 @@ function Films(): UI {
           Icon('@icons/forward-s.png', 16),
         ]).style({width: inner, height: 80, padding: side, focusable: true}).onClick(() => { void app.open(e) }),
       ])
-    }, (e, i) => `${i}:${e.id}:${e.title}:${e.durationMs}:${e.hasZh}:${e.hasEn}:${e.zhMachine === true}:${e.partial === true}:${e.image ?? ''}`),
+    }, (e, i) => `${i}:${e.id}:${e.title}:${e.durationMs}:${e.hasZh}:${e.hasEn}:${e.zhMachine === true}:${e.partial === true}:${e.to ?? ''}:${e.image ?? ''}`),
   ]).style({width: inner, backgroundColor: C.group, borderRadius: 12})
 }
 
@@ -406,8 +435,8 @@ function Glasses(): UI {
         : Space(0),
       p.page.get() === 'play' && p.needsZh.get() && !p.translating.get()
         ? Stack({gravity: 'center'}, [
-          Row({align: 'center', justify: 'center'}, [Icon('@icons/translate-k.png'), Space(8), Text({str: '翻译成中文'}).style({fontSize: 17, textColor: C.bg})])
-            .style({width: 172, height: 48, borderRadius: 24, backgroundColor: C.green, focusable: true}).onClick(() => translateAsk.set(true)),
+          Row({align: 'center', justify: 'center'}, [Icon('@icons/translate-k.png'), Space(8), Text({str: p.translateTo, maxLines: 1}).style({fontSize: 17, textColor: C.bg})])
+            .style({width: 196, height: 48, borderRadius: 24, backgroundColor: C.green, focusable: true}).onClick(() => translateAsk.set(true)),
         ]).style({width: mirror.width, height: mirror.height})
         : Space(0),
     ]).style({width: mirror.width, height: mirror.height, backgroundColor: C.bg, borderRadius: 10}),
@@ -548,7 +577,7 @@ function More(): UI {
             ])
             : Space(0),
           Link('@icons/type-w.png', '字幕样式', () => go('display')),
-          p.translating.get() ? Translating() : p.needsZh.get() || p.partial.get() || p.machine.get() ? Item('@icons/translate-w.png', '翻译成中文', () => { close(); translateAsk.set(true) }) : Space(0),
+          p.translating.get() ? Translating() : p.needsZh.get() || p.partial.get() || p.machine.get() || p.another.get() ? Item('@icons/translate-w.png', p.translateTo, () => { close(); translateAsk.set(true) }) : Space(0),
           p.playing.get() && p.paced.get() ? Column({}, [Space(8), Place(), Space(8)]) : Space(0),
           p.matches.get().length ? Swaps() : Space(0),
           p.removable.get() ? Item('@icons/trash-r.png', '删除', () => { close(); asking.set(true) }, C.red) : Space(0),
@@ -577,7 +606,7 @@ function Find(): UI {
   return Column({}, [
     Row({align: 'center'}, [
       Stack({gravity: 'center'}, [Icon('@icons/search-s.png')]).style({width: TAP, height: TAP}),
-      TextField({bind: p.find, placeholder: '听到的英文词', autoCorrect: false, capitalization: 'none'})
+      TextField({bind: p.find, placeholder: '听到的词', autoCorrect: false, capitalization: 'none'})
         .style({width: beside, height: TAP, padding: {top: 11, bottom: 11}, fontSize: 17, textColor: C.text, placeholderColor: C.dim, cursorColor: C.green, backgroundColor: NONE}),
     ]).style({width: inner, height: TAP, borderRadius: 12, backgroundColor: C.group}),
     Space(12),
@@ -670,7 +699,7 @@ function Display(): UI {
     ]).style(bar),
     Space(20),
     Row({align: 'center', justify: 'between'}, [
-      Text({str: '英文原句'}).style({fontSize: 17, textColor: C.text}),
+      Text({str: '原文'}).style({fontSize: 17, textColor: C.text}),
       Stack({gravity: 'centerStart'}, [
         Column({}, []).style({width: 27, height: 27, borderRadius: 14, backgroundColor: C.text}).animate({translateX: knob}, {duration: 200, easing: 'easeOut'}),
       ]).style({width: 51, height: 31, borderRadius: 16, backgroundColor: knobTrack}),
@@ -728,7 +757,7 @@ function Service(): UI {
       TextField({bind: p.apiKey, placeholder: '翻译密钥', obscureText: true, autoCorrect: false, capitalization: 'none'})
         .style({width: beside, height: TAP, padding: {top: 11, bottom: 11}, fontSize: 17, textColor: C.text, placeholderColor: C.dim, cursorColor: C.green, backgroundColor: NONE}),
     ]).style({width: inner, height: TAP, borderRadius: 12, backgroundColor: C.group}),
-    Note('没有中文时才用。翻译时，英文字幕会发给它。'),
+    Note('没有现成的译文时才用。翻译时，原文字幕会发给它。'),
     Space(20),
     Column({}, [
       Item('@icons/key-w.png', '测试密钥', () => { void app.saveKeys() }),

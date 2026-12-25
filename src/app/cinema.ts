@@ -12,13 +12,14 @@ import {cinemaSpeed, cutAt25, isChinese, mergeBilingual, toTrack} from '../core/
 import {autoPick, fetchPair, type LibraryMatch} from '../core/subtitleCat.ts'
 import {properNames} from '../core/names.ts'
 import {RealtimeRecognizer, type RealtimeSocket} from '../core/realtimeAsr.ts'
+import {called, LANGUAGES, sameSpeech, SHOWN, SPOKEN, type Lang} from '../core/language.ts'
 import {isMachineChinese, testTranslate, translateCues} from '../core/translate.ts'
 import {AppError, type Cue, type FetchLike, type Heard, type Track, type TranslatorConfig} from '../core/types.ts'
 import {blockTop, CANVAS, ENGLISH_SIZE, formatTime, holdForReading, LINE_RATIO, pageAt, paginate, usableLines} from './caption.ts'
-import {importFromPhone, listEntries, loadTrack, removeTrack, savePoster, saveTrack, setPoster, type Entry} from './library.ts'
+import {importFromPhone, listEntries, loadTrack, removeTrack, savePoster, saveTrack, setPoster, spokenAndShown, type Entry} from './library.ts'
 import {DEFAULTS, loadSettings, PROVIDERS, saveSettings, type Provider, type Settings} from './settings.ts'
 
-export type PageName = 'home' | 'play' | 'display' | 'service' | 'check' | 'find'
+export type PageName = 'home' | 'play' | 'display' | 'service' | 'check' | 'find' | 'language'
 type Timer = ReturnType<typeof setTimeout>
 /** 测试密钥和麦克风的一条结论 */
 export interface Result {text: string; ok: boolean}
@@ -113,7 +114,6 @@ const TEST_MIC_MS = 15_000
 const STATUS_MS = 2500
 const NO_MIC = '没有麦克风权限'
 const BY_RHYTHM = '改听说话的节奏，约 2 到 5 分钟'
-const SAMPLE = '这是字幕的位置和大小'
 
 /** state() 会把字面量放宽成 string，这里保留具体取值 */
 const choice = <T extends string>(value: T) => state(value) as unknown as State<T>
@@ -160,8 +160,21 @@ const aheadBy = (ms: number) => `${ms > 0 ? '提前' : '推后'} ${(Math.abs(ms)
 
 const micKey = (s: AudioSource) => `${s.sourceId}/${s.channelId}`
 
-/** 字幕库会标明译自哪种语言。原文不是中文的，中文都是网站逐行机翻的 */
-function machineMade(match: LibraryMatch, zh: number): boolean { return zh > 0 && !/chinese/i.test(match.sourceLanguage) }
+/** 字幕库会标明译自哪种语言。原文不是这种语言的，都是网站逐行机翻的 */
+function machineMade(match: LibraryMatch, zh: number, to: Lang): boolean { return zh > 0 && !LANGUAGES[to].source.test(match.sourceLanguage) }
+
+/** 「更多」最下面那行：这份字幕是怎么来的 */
+function sourceNote(found: {note: string; human: boolean; independent: number; fixed: number; doubtful: number; zh: readonly unknown[]}, to: Lang): string {
+  return [
+    found.note,
+    found.independent > 1 && found.fixed ? `比对后改正 ${found.fixed} 处` : '',
+    found.independent > 1 && found.doubtful ? `${found.doubtful} 处各版本说法不一` : '',
+    found.human && found.zh.length ? `${called(to)}用的是现成的字幕` : '',
+  ].filter(Boolean).join('。')
+}
+
+const spoken = (track: {from?: Lang} | null) => track?.from ?? SPOKEN
+const shown = (track: {to?: Lang} | null) => track?.to ?? SHOWN
 
 /** 零星几条没有中文不提示，大片缺失才提示翻译 */
 function missingZh(track: Track): boolean {
@@ -226,6 +239,11 @@ export class CinemaApp {
     metered: state(false),
     /** 全片哪里有人说话，给进度条用；at 是放到哪里，0 到 1000 */
     strip: state<Strip>([]), at: state(0),
+    from: choice<Lang>(SPOKEN), to: choice<Lang>(SHOWN), languages: state(''),
+    /** 按钮上的「翻译成…」 */
+    translateTo: state(''),
+    /** 这部片的字幕不是现在选的语言，可以另译一份 */
+    another: state(false),
     needsZh: state(false), machine: state(false), partial: state(false), removable: state(false), hasEn: state(false), listening: state(false),
     find: state(''), choices: state<LineChoice>([]), findNote: state(''),
     /** 选台词时翻到全片的哪里，0 到 1000 */
@@ -491,9 +509,9 @@ export class CinemaApp {
 
   /** 还没开始时，状态行说下一步该做什么 */
   private hint(): void {
-    if (this.phone.needsZh.get()) this.say('warn', '还没有中文')
+    if (this.phone.needsZh.get()) this.say('warn', `还没有${called(shown(this.track))}`)
     else if (this.phone.hasEn.get()) this.say('idle', '有人说话时，点「校准」')
-    else this.say('warn', '没有英文，不能自动校准')
+    else this.say('warn', `没有${called(spoken(this.track))}，不能自动校准`)
   }
 
   private flags(track: Track): void {
@@ -502,17 +520,30 @@ export class CinemaApp {
     this.phone.partial.set(partial)
     this.phone.needsZh.set(missing && !partial)
     this.phone.machine.set(track.zhMachine === true && !missing && !partial)
+    this.phone.another.set(this.other(track))
+    this.phone.translateTo.set(`翻译成${called(this.other(track) ? this.settings.to : shown(track))}`)
     if (waited && !this.phone.needsZh.get() && !this.phone.begun.get() && !this.phone.listening.get()) this.hint()
+  }
+
+  /** 现在选的语言和这部片存的不一样，而且有原文可译 */
+  private other(track: Track): boolean {
+    const to = this.settings.to
+    return shown(track) !== to && !sameSpeech(spoken(track), to) && track.cues.some(c => c.en)
+  }
+
+  chooseLanguage(change: {from?: Lang; to?: Lang}): void {
+    this.update(change)
+    if (this.track) this.flags(this.track)
   }
 
   importFile(): Promise<void> {
     return this.busy('正在读取字幕…', async () => {
       let got: Awaited<ReturnType<typeof importFromPhone>>
-      try { got = await importFromPhone() } catch (e) { this.trace('import', codeOf(e)); throw e }
+      try { got = await importFromPhone({from: this.settings.from, to: this.settings.to}) } catch (e) { this.trace('import', codeOf(e)); throw e }
       if (!got) return
       const {track, note, warning} = got
       let opened: boolean
-      try { opened = await this.adopt(isMachineChinese(track.cues) ? {...track, zhMachine: true} : track) } catch (e) {
+      try { opened = await this.adopt(sameSpeech(shown(track), SHOWN) && isMachineChinese(track.cues) ? {...track, zhMachine: true} : track) } catch (e) {
         throw codeOf(e) === 'RESOURCE_LIMIT' ? new AppError('FULL', '存不下这份字幕。删掉几部看过的影片再试。') : e
       }
       if (note) Toast.show(note)
@@ -576,22 +607,23 @@ export class CinemaApp {
 
   /** 到字幕库里找，多份互相核对后自动选一份。返回 false 表示都没有 */
   private async findSubtitles(tries: FilmQuery[], film?: Film): Promise<boolean> {
+    const {from, to} = this.settings, languages = {from, to}
     for (const {title, year} of tries) {
       let found: Awaited<ReturnType<typeof autoPick>>
-      try { found = await autoPick(title, netFetch, text => this.phone.busy.set(text + '…'), {year}) } catch (e) {
+      try { found = await autoPick(title, netFetch, text => this.phone.busy.set(text + '…'), {year, from, to}) } catch (e) {
         if (codeOf(e) === 'NOT_FOUND') continue
         throw e
       }
       const real = found.match.year ?? year
       // 同一部片再搜一次就更新原来那条，自己译过的留着
-      const old = this.phone.entries.get().find(e => !e.builtIn && !e.ownZh && e.id.startsWith('lib') && e.title === title && e.year === real)
+      const old = this.phone.entries.get().find(e => !e.builtIn && !e.ownZh && e.id.startsWith('lib') && e.title === title && e.year === real && spoken(e) === from && shown(e) === to)
       const track = toTrack({
-        id: old?.id ?? `lib${Date.now()}`, title, ...(real ? {year: real} : {}), zhMachine: machineMade(found.match, found.zh.length), jumpy: !found.steady,
+        id: old?.id ?? `lib${Date.now()}`, title, ...(real ? {year: real} : {}), ...spokenAndShown(languages), zhMachine: found.zh.length > 0 && !found.human, jumpy: !found.steady,
       }, mergeBilingual(found.zh, found.en))
       const opened = await this.adopt(track, film ? await savePoster(film, posterBytes) : undefined)
       this.phone.films.set([])
       if (!opened) return true
-      this.phone.source.set(found.note)
+      this.phone.source.set(sourceNote(found, to))
       this.phone.matches.set(found.alternatives.slice(0, 6))
       this.used = found.match
       return true
@@ -622,10 +654,13 @@ export class CinemaApp {
       const before = this.track, old = this.entry
       if (!before || !old) return
       const others = this.phone.matches.get().filter(m => m.page !== match.page)
-      const kept = this.spare.get(match.page), pair = kept ? null : await fetchPair(match, netFetch)
+      const kept = this.spare.get(match.page), pair = kept ? null : await fetchPair(match, netFetch, {from: spoken(before), to: shown(before)})
+      // 影片说的就是想看的语言，原话直接当字幕
+      if (pair && sameSpeech(spoken(before), shown(before))) pair.zh = pair.en
       const id = old.builtIn || (this.track ?? before).ownZh ? `lib${Date.now()}` : old.id
       const track = kept ? {...kept, id} : toTrack({
-        id, title: before.title, ...(before.year ? {year: before.year} : {}), zhMachine: machineMade(match, pair!.zh.length), jumpy: true,
+        id, title: before.title, ...(before.year ? {year: before.year} : {}), ...(before.from ? {from: before.from} : {}), ...(before.to ? {to: before.to} : {}),
+        zhMachine: !sameSpeech(spoken(before), shown(before)) && machineMade(match, pair!.zh.length, shown(before)), jumpy: true,
       }, mergeBilingual(pair!.zh, pair!.en))
       // 等下载的时候用户已经离开这部片
       if (this.entry?.id !== old.id) return
@@ -677,14 +712,17 @@ export class CinemaApp {
     this.phone.error.set('')
     let config: TranslatorConfig
     try { config = this.translator() } catch (e) { this.fail(reason(e), true); return }
-    const id = this.entry?.builtIn ? `own${Date.now()}` : track.id
+    // 换一种语言就另存一份，原来译好的留着
+    const from = spoken(track), another = this.other(track), to = another ? this.settings.to : shown(track)
+    const id = this.entry?.builtIn || another && track.cues.some(c => c.zh) ? `own${Date.now()}` : track.id
     const job = this.job = {id, stop: new AbortController(), drop: false, writing: Promise.resolve()}
-    const replaceZh = track.zhMachine === true
-    let latest = track.cues, done = new Set<number>(track.translated ?? []), changed = false, saving: Timer | undefined
+    const replaceZh = track.zhMachine === true && !another
+    const source = another ? track.cues.filter(c => c.en).map(({zh: _, ...cue}) => cue) : track.cues
+    let latest = source, done = new Set<number>(another ? [] : track.translated ?? []), changed = false, saving: Timer | undefined
     const write = async (finished: boolean): Promise<void> => {
       if (job.drop) return
-      const {translated: _, ...rest} = track
-      const next: Track = {...rest, id, cues: latest, ownZh: true, zhMachine: replaceZh && !finished, ...(finished ? {} : {translated: [...done]})}
+      const {translated: _, to: _to, ...rest} = track
+      const next: Track = {...rest, ...spokenAndShown({from, to}), id, cues: latest, ownZh: true, zhMachine: replaceZh && !finished, ...(finished ? {} : {translated: [...done]})}
       const entry = await saveTrack(next)
       if (job.drop || this.track !== track && this.entry?.id !== id) return
       // 只换字幕内容，不动时间
@@ -702,18 +740,18 @@ export class CinemaApp {
     this.phone.translated.set(0)
     this.phone.translating.set(`《${track.title}》先通读全片`)
     try {
-      const all = await translateCues(track.cues, {title: track.title}, config, {
+      const all = await translateCues(source, {title: track.title}, config, {
         fetch: netFetch, signal: job.stop.signal,
         onProgress: (n, total) => { this.phone.translating.set(`《${track.title}》正在翻译`); this.phone.translated.set(Math.round(n / total * 1000)) },
         onBatch: (cues, ids) => {
           latest = cues; done = new Set(ids); changed = true
           saving ??= setTimeout(() => { saving = undefined; void save(false).catch(() => undefined) }, SAVE_EVERY_MS)
         },
-      }, {replaceZh, done})
+      }, {replaceZh, done, from, to})
       latest = all
       clearTimeout(saving)
       // 漏得多就留着「接着翻译」，零星几条不再打扰
-      await save(all.fallbackCount <= track.cues.length * 0.02)
+      await save(all.fallbackCount <= source.length * 0.02)
       Toast.show(`《${track.title}》译好了`)
     } catch (e) {
       clearTimeout(saving)
@@ -1530,7 +1568,7 @@ export class CinemaApp {
     this.cloudNote = ''
     const epoch = ++this.epoch
     let recognizer: Recognizer
-    try { recognizer = this.recognizer() } catch (e) { this.dropEar(reason(e)); this.fail(reason(e), true); return }
+    try { recognizer = this.recognizer(spoken(this.track)) } catch (e) { this.dropEar(reason(e)); this.fail(reason(e), true); return }
     const mine = <T>(f: (v: T) => void) => (v: T) => { if (epoch === this.epoch) f(v) }
     const session = this.newSession(recognizer, mine((h: Heard) => this.onHeard(h)), mine((s: ListenStatus) => this.onStatus(s)))
     this.session = session
@@ -1544,7 +1582,7 @@ export class CinemaApp {
         if (!c.sources.includes(this.settings.mic)) from = c.sources[0]
         if (!c.available || !from) { this.dropEar('手机上没有配置识别服务'); return }
       }
-      if (epoch === this.epoch) await session.start({source: from ?? this.settings.mic, language: 'en-US'})
+      if (epoch === this.epoch) await session.start({source: from ?? this.settings.mic, language: LANGUAGES[spoken(this.track)].host})
     })
       .catch(mine((e: unknown) => this.dropEar(reason(e), this.settings.engine === 'cloud')))
   }
@@ -1565,7 +1603,7 @@ export class CinemaApp {
     if (old) { const before = this.micIdle; this.micIdle = Promise.all([before, old.stop().catch(() => undefined)]).then(() => undefined) }
   }
 
-  private recognizer(): Recognizer {
+  private recognizer(from: Lang): Recognizer {
     if (this.settings.engine === 'host') return speechRecognition as unknown as Recognizer
     if (!this.settings.speechKey) throw new AppError('AUTH', '用 OpenAI 识别台词，要先填你自己的密钥。')
     return new RealtimeRecognizer({
@@ -1577,7 +1615,7 @@ export class CinemaApp {
       },
       now, setTimer: (f, ms) => setTimeout(f, ms), clearTimer: t => clearTimeout(t as Timer),
       config: {
-        baseUrl: PROVIDERS.openai.baseUrl, apiKey: this.settings.speechKey,
+        baseUrl: PROVIDERS.openai.baseUrl, apiKey: this.settings.speechKey, language: LANGUAGES[from].asr,
         // 导入的文件名会当片名，去掉引号和换行再放进提示词
         prompt: `Dialogue from the film "${(this.track?.title ?? '').replace(/["\s]+/g, ' ').trim().slice(0, 80)}", heard in a cinema with music and sound effects.`,
         keywords: this.names,
@@ -1861,8 +1899,8 @@ export class CinemaApp {
     this.update(change)
     this.closeMenu()
     this.previewing = true
-    this.view.captionZh.set(paginate(SAMPLE + '，长一点的句子会这样换行', this.settings.fontSize, this.lines())[0]!)
-    this.view.captionEn.set('English line looks like this')
+    this.view.captionZh.set(paginate(LANGUAGES[this.settings.to].sample, this.settings.fontSize, this.lines())[0]!)
+    this.view.captionEn.set(this.settings.from === 'en' ? 'English line looks like this' : LANGUAGES[this.settings.from].sample)
     this.limitPreview()
   }
 
@@ -1895,6 +1933,8 @@ export class CinemaApp {
     p.trim.set(s.trimMs ? `每次都${aheadBy(s.trimMs)}` : '')
     p.earReady.set(s.engine === 'host' || s.speechKey !== '')
     p.atHome.set(s.atHome)
+    p.from.set(s.from); p.to.set(s.to)
+    p.languages.set(`${LANGUAGES[s.from].label} → ${LANGUAGES[s.to].label}`)
   }
 
   /** 输入框单独回填，免得改别的设置时冲掉还没保存的内容 */
@@ -1940,7 +1980,7 @@ export class CinemaApp {
 
   private async testTranslator(): Promise<Result> {
     try {
-      const zh = await requestDeadline(signal => testTranslate('The lights are going down.', this.translator(), {fetch: netFetch, signal}), TEST_NET_MS, {})
+      const zh = await requestDeadline(signal => testTranslate('The lights are going down.', this.translator(), {fetch: netFetch, signal}, this.settings.to), TEST_NET_MS, {})
       return {ok: true, text: `翻译可以用。试译：${zh}`}
     } catch (e) { return {ok: false, text: '翻译用不了：' + reason(e)} }
   }
@@ -1962,7 +2002,8 @@ export class CinemaApp {
 
   /** 按现在选的麦克风和识别方式真的听一小段 */
   testMic(): Promise<void> {
-    return this.busy('正在听，请放一段英文，或说几句英文…', async () => {
+    const from = this.settings.from, name = called(from)
+    return this.busy(`正在听，请放一段${name}，或说几句${name}…`, async () => {
       this.testing = true
       this.quiet()
       this.fine = null
@@ -1970,18 +2011,19 @@ export class CinemaApp {
       await within(this.micIdle, MIC_WAIT_MS)
       let session: ListenSession<Timer> | undefined
       const result = await Promise.race([
-        pause(TEST_MIC_MS).then((): Result => ({ok: false, text: '没听出英文。靠近一点再试，或者换一种识别方式。'})),
+        pause(TEST_MIC_MS).then((): Result => ({ok: false, text: `没听出${name}。靠近一点再试，或者换一种识别方式。`})),
         new Promise<Result>(resolve => {
           const bad = (text: string) => resolve({ok: false, text})
           try {
-            session = this.newSession(this.recognizer(), h => {
-              if (h.text.trim().split(/\s+/).length > 2) resolve({ok: true, text: `听得清，可以校准。刚才听到：${h.text}`})
+            session = this.newSession(this.recognizer(from), h => {
+              // 日文、中文不写空格，看字数
+              if (h.text.trim().split(/\s+/).length > 2 || /[\u3040-\u9fff]/.test(h.text) && h.text.trim().length > 5) resolve({ok: true, text: `听得清，可以校准。刚才听到：${h.text}`})
             }, s => {
               if (s.code?.startsWith('PERMISSION')) bad('没有麦克风权限。请在系统设置里允许 RayNeo AI 使用麦克风。')
               else if (s.code === 'ASR_SILENT') bad('没有声音。请确认眼镜已连接，并且没有别的功能在录音。')
               else if (s.state === 'error' || s.state === 'retrying') bad(`识别用不了（${s.code || s.detail || '原因不明'}）。${this.settings.engine === 'host' ? '可以换成 OpenAI 识别。' : ''}`)
             })
-            session.start({source: this.settings.mic, language: 'en-US'}).catch((e: unknown) => bad(reason(e)))
+            session.start({source: this.settings.mic, language: LANGUAGES[from].host}).catch((e: unknown) => bad(reason(e)))
           } catch (e) { bad(reason(e)) }
         }),
       ])

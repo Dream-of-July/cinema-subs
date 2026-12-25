@@ -1,7 +1,10 @@
 import {compress, files, resources, storage} from 'rapp'
-import {decodeSubtitleBytes, estimateShift, isChinese, mergeBilingual, parseSubtitles, shiftCues, splitLanguages, toTrack, type Subtitle} from '../core/subtitle.ts'
+import {decodeSubtitleBytes, estimateShift, isChinese, mergeBilingual, parseSubtitles, shiftCues, splitLanguages, toTrack, withoutMusicMarks, type Subtitle} from '../core/subtitle.ts'
 import {decodeSubtitle, unzipSubtitles, type CodePage} from '../core/subtitleFile.ts'
 import type {Film} from '../core/filmInfo.ts'
+import {mergeVersions} from '../core/consensus.ts'
+import {detectLanguage} from '../core/detectLanguage.ts'
+import {called, sameSpeech, SHOWN, SPOKEN, type Lang} from '../core/language.ts'
 import {AppError, type Track, type TrackIndex} from '../core/types.ts'
 
 /** partial：翻译到一半，还能接着译；ownZh 同 Track；poster 是存在手机里的海报，空串是找过没有；image 是这次运行里载好的图，不存 */
@@ -59,7 +62,9 @@ export async function listEntries(): Promise<Entry[]> {
 }
 
 export async function loadTrack(entry: Entry): Promise<Track> {
-  return readJson<Track>(entry.builtIn ? await resources.resolvePath('@' + entry.file) : entry.file)
+  const track = await readJson<Track>(entry.builtIn ? await resources.resolvePath('@' + entry.file) : entry.file)
+  // 以前存下的也清掉配乐标记。译到一半的先不动，它按行号记着译到哪
+  return track.translated ? track : {...track, cues: withoutMusicMarks(track.cues)}
 }
 
 export async function saveTrack(track: Track, poster?: string): Promise<Entry> {
@@ -73,7 +78,8 @@ export async function saveTrack(track: Track, poster?: string): Promise<Entry> {
   const entry: Entry = {
     id: track.id, title: track.title, ...(track.year ? {year: track.year} : {}), durationMs: track.durationMs, file, cues: track.cues.length,
     hasZh: track.cues.some(c => c.zh), hasEn: track.cues.some(c => c.en), ...(track.zhMachine ? {zhMachine: true} : {}),
-    ...(track.translated ? {partial: true as const} : {}), ...(track.ownZh ? {ownZh: true as const} : {}), builtIn: false,
+    ...(track.translated ? {partial: true as const} : {}), ...(track.ownZh ? {ownZh: true as const} : {}),
+    ...(track.from ? {from: track.from} : {}), ...(track.to ? {to: track.to} : {}), builtIn: false,
   }
   await changeOwn(own => {
     // 译完、换字幕都会重存一遍，海报留着
@@ -107,6 +113,9 @@ export async function removeTrack(entry: Entry): Promise<void> {
 
 /** note：导入时顺手处理了什么；warning：结果可能不对，要用户留意。没有就是空串 */
 export interface Imported {track: Track; note: string; warning: string}
+export interface Languages {from: Lang; to: Lang}
+/** 和旧版一样的不写，存下的文件不变 */
+export const spokenAndShown = ({from, to}: Languages): {from?: Lang; to?: Lang} => ({...(from === SPOKEN ? {} : {from}), ...(to === SHOWN ? {} : {to})})
 type Part = ReturnType<typeof splitLanguages>
 
 const loadCodePage = async (name: CodePage) => readAll(await resources.resolvePath(`@codepages/${name}.bin`))
@@ -139,10 +148,21 @@ function join(parts: Part[], ...sides: ('zh' | 'en')[]): {zh: Subtitle[]; en: Su
   return {...parts.reduce((a, b) => size(b) > size(a) ? b : a), extra: true}
 }
 
-function buildTrack(title: string, parts: Part[], skipped: string[]): Imported {
+const breathe = () => new Promise<void>(resolve => { setTimeout(resolve, 0) })
+/** 同一部片选了几份原文，就互相比对，把各自听错的词改回来。比不出来返回 null */
+async function compare(base: Subtitle[], others: Subtitle[][]): Promise<{en: Subtitle[]; note: string} | null> {
+  const work = mergeVersions({cues: base}, others.map(cues => ({cues})))
+  let step = work.next()
+  while (!step.done) { await breathe(); step = work.next() }
+  const {cues, independent, changed, added} = step.value
+  return independent > 1 ? {en: cues, note: `比对了 ${independent} 份字幕${changed + added ? `，改正 ${changed + added} 处` : ''}`} : null
+}
+
+async function buildTrack(title: string, parts: Part[], skipped: string[], languages: Languages): Promise<Imported> {
+  const {from, to} = languages, spoken = called(from), shown = called(to)
   let warning = ''
   const notes = skipped.length ? [`「${skipped[0]}」${skipped.length > 1 ? `等 ${skipped.length} 个文件` : ''}里没有读到字幕，已跳过`] : []
-  const finish = (zh: Subtitle[], en: Subtitle[]) => ({track: toTrack({id: `own${Date.now()}`, title}, mergeBilingual(zh, en)), note: notes.join('。'), warning})
+  const finish = (zh: Subtitle[], en: Subtitle[]) => ({track: toTrack({id: `own${Date.now()}`, title, ...spokenAndShown(languages)}, mergeBilingual(zh, en)), note: notes.join('。'), warning})
   const of = (language: Part['language']) => parts.filter(p => p.language === language)
   // 双语文件自己就配好了对，不用另一份
   const both = join(of('both'), 'zh', 'en')
@@ -151,26 +171,31 @@ function buildTrack(title: string, parts: Part[], skipped: string[]): Imported {
     if (both.extra) repeated('双语')
     return finish(both.zh, both.en)
   }
-  const {zh, extra: moreZh} = join(of('zh'), 'zh'), {en, extra: moreEn} = join(of('en'), 'en')
-  if (moreZh || moreEn) repeated(moreZh ? '中文' : '英文')
+  const {zh: found, extra: moreZh} = join(of('zh'), 'zh'), {en: fullest, extra: moreEn} = join(of('en'), 'en')
+  const compared = moreEn ? await compare(fullest, of('en').map(p => p.en).filter(en => en !== fullest)) : null
+  const en = compared?.en ?? fullest
+  if (compared) notes.push(compared.note)
+  if (moreZh || moreEn && !compared) repeated(moreZh ? shown : spoken)
+  // 影片说的就是想看的语言，原话直接当字幕
+  const zh = sameSpeech(from, to) && !found.length ? en.map(({start, end, text}) => ({start, end, text})) : found
   if (!zh.length || !en.length) return finish(zh, en)
-  // 对时靠听英文台词，所以挪中文去就英文
+  // 对时靠听原话，所以挪译文去就原话
   const {shiftMs, matched} = estimateShift(zh, en)
-  if (!matched) warning = '两份字幕可能不是同一个版本，中文可能对不准'
-  else if (shiftMs) notes.push(`中文比英文${shiftMs > 0 ? '早' : '晚'} ${(Math.abs(shiftMs) / 1000).toFixed(1)} 秒，已自动调齐`)
+  if (!matched) warning = `两份字幕可能不是同一个版本，${shown}可能对不准`
+  else if (shiftMs) notes.push(`${shown}比${spoken}${shiftMs > 0 ? '早' : '晚'} ${(Math.abs(shiftMs) / 1000).toFixed(1)} 秒，已自动调齐`)
   return finish(matched && shiftMs ? shiftCues(zh, shiftMs) : zh, en)
 }
 
 /** iPhone 交过来的文件名里，中文都变成了下划线；压缩包里面的名字是完好的。哪个有中文就用哪个 */
 function titleFrom(names: string[]): string {
   const titles = names.map(name => name.replace(/^.*[\\/]/, '').replace(/\.(srt|vtt|ass|ssa|txt|zip)$/i, '')
-    .replace(/[._ -](zh|en|chs|cht|eng|chi)([-_](hans|hant|cn|tw|hk|zh|en|us|gb))?$/i, '').replace(/[_\s]+/g, ' ').trim())
+    .replace(/[._ -](zh|en|chs|cht|eng|chi|ja|jpn|ko|kor|es|spa|fr|fre|fra|de|ger|deu|it|ita|pt|por)([-_](hans|hant|cn|tw|hk|zh|en|us|gb|br|419))?$/i, '').replace(/[_\s]+/g, ' ').trim())
     .filter(title => /[\p{L}\d]/u.test(title) && !title.includes('\ufffd'))
   return titles.find(isChinese) ?? titles[0] ?? '导入的字幕'
 }
 
 /** 可以一次选好几个：中英两份、压缩包、拆开的上下集。返回 null 表示用户取消。 */
-export async function importFromPhone(): Promise<Imported | null> {
+export async function importFromPhone(wanted: Languages = {from: SPOKEN, to: SHOWN}): Promise<Imported | null> {
   let picked: Awaited<ReturnType<typeof files.importFiles>>
   // 不写 accept：.ass、.txt、大写后缀和没后缀的都能选，内容自己认
   try { picked = await files.importFiles({multiple: true, maxFiles: 8}) } catch (e) {
@@ -180,7 +205,7 @@ export async function importFromPhone(): Promise<Imported | null> {
   }
   if (!picked.length) return null
   const found: {name: string; bytes: Uint8Array}[] = []
-  const good: {name: string; part: Part}[] = [], skipped: string[] = []
+  const read: {name: string; cues: Subtitle[]}[] = [], skipped: string[] = []
   let archive = false, refused: AppError | undefined
   for (const p of picked) {
     const bytes = await readAll(p.path)
@@ -200,13 +225,17 @@ export async function importFromPhone(): Promise<Imported | null> {
   }
   for (const {name, bytes} of found) {
     const cues = parseSubtitles(await decodeSubtitle(bytes, loadCodePage))
-    if (cues.length) good.push({name, part: splitLanguages(cues)})
+    if (cues.length) read.push({name, cues})
     else skipped.push(name.replace(/^.*[\\/]/, ''))
   }
-  if (!good.length) {
+  if (!read.length) {
     if (refused) throw refused
     throw new AppError('EMPTY', archive ? 'RAR 和 7Z 打不开，请先解压，或换成 ZIP。'
       : found.length ? '这个文件里没有读到字幕。支持 SRT、VTT、ASS。' : '压缩包里没有字幕文件。')
   }
-  return buildTrack(titleFrom([...picked.length === 1 ? [picked[0]!.name] : [], ...good.map(g => g.name)]), good.map(g => g.part), skipped)
+  // 设的是英文片，导入的却是法文字幕：按文件里的语言来，校准时才听得懂
+  const seen = read.map(r => detectLanguage(r.cues)), known = seen.filter((l): l is Lang => l !== undefined && !sameSpeech(l, wanted.to))
+  const from = known.length && !known.some(l => sameSpeech(l, wanted.from)) ? known[0]! : wanted.from
+  const languages = {from, to: wanted.to}
+  return buildTrack(titleFrom([...picked.length === 1 ? [picked[0]!.name] : [], ...read.map(r => r.name)]), read.map(r => splitLanguages(r.cues, languages)), skipped, languages)
 }

@@ -1,3 +1,4 @@
+import type { Lang } from './language.ts'
 import { AppError, type Cue, type Track } from './types.ts'
 
 export interface Subtitle {
@@ -156,14 +157,141 @@ function divide(cues: readonly Subtitle[], kinds: readonly Kind[][]): { zh: Subt
   return { zh, en }
 }
 
-/** Sorts a file into Chinese and English. Cues holding both are split by line and keep their timing. */
-export function splitLanguages(source: readonly Subtitle[]): { language: 'zh' | 'en' | 'both'; zh: Subtitle[]; en: Subtitle[] } {
+type Latin = Exclude<Lang, 'ja' | 'ko' | 'zh-Hans' | 'zh-Hant'>
+
+// Shared words (de, la, que, no, ...) are poor evidence, particularly for Spanish vs Portuguese.
+const clues: [Latin, string, RegExp][] = [
+  ['en', 'the a an is are was were be been have has had do does did can could would will should must i you he she it we they me my your our his her their this that these those of to in on at with from for and but or not if so as about what when where why how who here there now just yes no like need want know',
+    /\b(?:hello|thanks|please|cannot|don['’]t|isn['’]t|you['’]re)\b/u],
+  ['fr', 'je tu il elle nous vous ils elles me moi toi mon ma mes ton ta son ses notre votre ce cet cette ces le la les des du une au aux et ou mais pour avec dans sur par est suis sommes sont ai avez ne pas plus comme qui quoi quand où ici bien très oui vais vas à là',
+    /[œëîûù]|(?:^|\s)(?:bonjour|merci|voilà|qu['’]|j['’]|c['’]est)/u],
+  ['de', 'der die das den dem des ein eine einen einem einer ich du er sie es wir ihr mich mir dich mein dein ist bin bist sind hat haben wird war nicht kein mit zu für von im am auf aus und oder aber wenn auch noch was wer wie geht dir wo hier da so ja nein',
+    /[äöß]|(?:^|\s)(?:danke|hallo|bitte|schon|nicht)\b/u],
+  ['es', 'el la los las un una unos unas yo tú él ella nosotros vosotros ellos usted mi mis su sus lo se es son está estoy estás estamos hay tengo hemos ha por para en del al con y pero como qué quién dónde cuando cómo aquí ahora más muy sí no sé puedes quiero quieres vamos',
+    /[ñ¿¡]|(?:^|\s)(?:hola|gracias|dónde|también|quiero|estoy)\b/u],
+  ['it', 'il lo gli le la un una uno io tu lui lei noi voi loro mi ti ci mio mia tuo tua è sono sia sei siamo ho hai ha non che di del della dei delle al alla nel nella da con per e ma questo questa quello cosa dove come quando qui adesso anche molto più sì no',
+    /[ìò]|(?:^|\s)(?:ciao|grazie|perché|siamo|sono)\b/u],
+  ['pt', 'o a os as um uma uns umas eu tu ele ela nós eles elas meu minha seus sua isso este esta esse é são estou está estamos tem tenho há foi não se em na no nos nas do da dos das com por para e mas ou como onde aqui agora já mais vai muito sim quero vamos pode',
+    /[ãõ]|(?:^|\s)(?:você|vocês|obrigad[oa]|também|hoje|muito|estou)(?!\p{L})/u],
+]
+const lexicons = clues.map(([lang, words, marker]) => ({ lang, words: new Set(words.split(' ')), marker }))
+
+// Count a shared function word less than one pointing to a single language.
+const frequency = new Map<string, number>()
+for (const { words } of lexicons) {
+  for (const word of words) frequency.set(word, (frequency.get(word) ?? 0) + 1)
+}
+
+function latinLanguage(text: string): Lang | undefined {
+  const words = new Set(text.match(/\p{Script=Latin}+/gu))
+  const scores = lexicons.map(({ lang, words: dictionary, marker }) => {
+    let score = marker.test(text) ? 3 : 0
+    for (const word of words) if (dictionary.has(word)) score += 1 / frequency.get(word)!
+    return { lang, score }
+  }).sort((a, b) => b.score - a.score)
+  const [best, next] = scores
+  if (best.score >= 1.5 && best.score - next.score >= 1) return best.lang
+}
+
+const simplified = /[这们个来时会为说对没还过让开门车东见听话问从长当样现点经应实头发国爱气谁吗么学书边进远给动电带场马风万钱买卖办别关间体简汉语湾龙广岁准备钟请认觉错轻亲写离块张钥]/gu
+const traditional = /[這們個來時會為說對裡裏沒還過讓開門車東見聽話問從長當樣現點經應實頭發後國愛氣誰嗎麼學書邊進遠給動電帶場馬風萬錢買賣辦別關間體簡漢語臺灣龍廣歲準備鐘請認覺錯輕親寫離塊張鑰]/gu
+
+function scriptOf(text: string) {
+  if (/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(text)) return 'ja'
+  if (/\p{Script=Hangul}/u.test(text)) return 'ko'
+  if (/\p{Script=Han}/u.test(text)) return 'han'
+  if (/\p{Script=Latin}/u.test(text)) return 'latin'
+}
+
+// The standalone prepare tool ships subtitle.ts and types.ts alone. Keep the shared
+// script and word evidence here, without a runtime dependency on the language catalogue.
+export function languageEvidence(cues: readonly { text: string }[]): { writing?: ReturnType<typeof scriptOf>; lang?: Lang } {
+  const text = cues.map(cue => cue.text).join('\n').normalize('NFC').toLowerCase()
+  const counts = { ja: 0, ko: 0, han: 0, latin: 0 }
+  for (const line of text.split('\n')) {
+    const writing = scriptOf(line)
+    if (writing) counts[writing]++
+  }
+  const { ja, ko, han, latin } = counts
+  if (latin > ja + ko + han) return { writing: 'latin', lang: latinLanguage(text) }
+  if (ko > ja + han + latin) return { writing: 'ko', lang: 'ko' }
+  if (ja + han <= ko + latin) return {}
+  if (ja || /[駅発転図気読広辺鉄売続険楽乗働込峠畑]/u.test(text)) return { writing: 'ja', lang: 'ja' }
+  const simple = text.match(simplified)?.length ?? 0
+  const variants = text.match(traditional) ?? []
+  // One shared kanji in a title (e.g. 東京) alone does not establish traditional Chinese.
+  if (!simple && variants.length === 1 && /[東門車見書愛時問長動電場馬風間語張]/u.test(variants[0])) return { writing: 'han' }
+  const lang = simple > variants.length * 2 ? 'zh-Hans' : variants.length > simple * 2 ? 'zh-Hant' : undefined
+  return { writing: 'han', lang }
+}
+
+interface LanguagePair { from: Lang; to: Lang }
+interface Split { language: 'zh' | 'en' | 'both'; zh: Subtitle[]; en: Subtitle[] }
+
+function single(source: readonly Subtitle[], kind: Kind): Split {
+  return kind === 'zh' ? { language: 'zh', zh: [...source], en: [] } : { language: 'en', zh: [], en: [...source] }
+}
+
+function script(lang: Lang) {
+  if (lang === 'ja' || lang === 'ko') return lang
+  return lang === 'zh-Hans' || lang === 'zh-Hant' ? 'han' : 'latin'
+}
+
+/** en is the spoken side, zh the displayed side, regardless of script. */
+export function splitLanguages(source: readonly Subtitle[], pair: LanguagePair = { from: 'en', to: 'zh-Hans' }): Split {
+  const { from, to } = pair
+  if (from === 'en' && to === 'zh-Hans') return splitLegacy(source)
+  const spoken = script(from), shown = script(to)
+  if (from === to || (spoken === 'han' && shown === 'han')) return single(source, 'en')
+
+  function classify(cues: readonly { text: string }[]): Kind {
+    const { writing, lang } = languageEvidence(cues)
+    if (lang === from) return 'en'
+    if (lang === to) return 'zh'
+    // Reject a known third language, but either form of Chinese fits a Chinese track.
+    if (spoken === shown || (lang && writing !== 'han')) return
+    if (writing === spoken) return 'en'
+    if (writing === shown) return 'zh'
+    if (writing === 'han' && !lang) return from === 'ja' ? 'en' : to === 'ja' ? 'zh' : undefined
+  }
+
+  const whole = classify(source)
+  const rows = source.map(cue => cue.text.split('\n'))
+  const kinds = rows.map(row => row.map(text => classify([{ text }])))
+  // Use both columns as samples, including when two subtitle layers have slightly different timings.
+  const pairs: { a: number; b: number }[] = []
+  for (let i = 0; i < rows.length; i++) {
+    if (rows[i].length === 2) pairs.push({ a: i, b: i })
+    else if (rows[i].length === 1 && rows[i + 1]?.length === 1 && overlaps(source[i], source[i + 1])) {
+      pairs.push({ a: i, b: i + 1 })
+      i++
+    }
+  }
+  const first = classify(pairs.map(({ a }) => ({ text: rows[a][0] })))
+  const second = classify(pairs.map(({ b }) => ({ text: rows[b].at(-1)! })))
+  if (first && second && first !== second) {
+    for (const { a, b } of pairs) {
+      const left = kinds[a][0], right = kinds[b].at(-1)
+      // Two clearly identified lines of the same Latin language can just be a wrapped sentence.
+      if (spoken === shown && left && left === right) continue
+      kinds[a][0] = first
+      kinds[b][kinds[b].length - 1] = second
+    }
+  }
+  const split = divide(source, kinds.map(kind => kind.some(Boolean) ? kind : [whole ?? 'en']))
+  const lines = mergeBilingual(split.zh, split.en)
+  const paired = lines.filter(cue => cue.zh && cue.en).length
+  if (paired && paired * 3 >= lines.length) return { language: 'both', ...split }
+  return single(source, whole)
+}
+
+function splitLegacy(source: readonly Subtitle[]): Split {
   const cues = breakLines(source)
   const kinds = cues.map(cue => cue.text.split('\n').map((line): Kind =>
     isChinese(line) ? 'zh' : /[A-Za-z\u00c0-\u024f]/.test(line) ? 'en' : undefined))
   const split = divide(cues, kinds)
   // 中英文可以在同一条里，也可以各自成条、时间差一点。三分之一以上的台词两种都有才算双语：招牌、片头署名没有这么多
-  const lines = mergeBilingual(split.zh, split.en)
+  const lines = mergeLines(split.zh, split.en, cleanLegacyEnglish)
   const paired = lines.filter(cue => cue.zh && cue.en).length
   const han = cues.filter((_, i) => kinds[i].includes('zh'))
   if (!paired || paired * 3 < lines.length) return han.length * 2 > cues.length ? { language: 'zh', zh: [...cues], en: [] } : { language: 'en', zh: [], en: [...cues] }
@@ -231,7 +359,7 @@ const peakBins = 15
  * Two versions of one film pile up at a single start difference, while unrelated files spread evenly.
  * matched is false when the timings disagree even after applying shiftMs.
  */
-export function estimateShift(zh: readonly Subtitle[], en: readonly Subtitle[]): { shiftMs: number; matched: boolean } {
+export function estimateShift(zh: readonly Subtitle[], en: readonly Subtitle[]): { shiftMs: number; matched: boolean; clear?: boolean } {
   const size = Math.min(zh.length, en.length)
   // Too few lines to tell a coincidence from a match.
   if (size < 30) return { shiftMs: 0, matched: true }
@@ -263,19 +391,39 @@ export function estimateShift(zh: readonly Subtitle[], en: readonly Subtitle[]):
     const close = gaps.filter(gap => Math.abs(gap - shiftMs) <= (nearBins + 1) * binMs).sort((a, b) => a - b)
     shiftMs = close[close.length >> 1]
   }
-  return { shiftMs: Math.abs(shiftMs) < 300 ? 0 : shiftMs, matched: true }
+  // Preserve the original enumerable result for callers comparing or serializing it.
+  return Object.defineProperty({ shiftMs: Math.abs(shiftMs) < 300 ? 0 : shiftMs, matched: true }, 'clear', { value: true })
 }
 
 export function shiftCues(cues: readonly Subtitle[], ms: number): Subtitle[] {
   return cues.filter(cue => cue.end + ms > 0).map(cue => ({ ...cue, start: Math.max(0, cue.start + ms), end: cue.end + ms }))
 }
 
-export function cleanEnglish(text: string): string {
+// The original English index and the legacy importer's pairing count must remain reproducible.
+export function cleanLegacyEnglish(text: string): string {
   return text.replace(/\[[^\]]*\]|\([^)]*\)|♪/g, ' ')
     .replace(/^[ \t]*(?:-[ \t]*)?[A-Z][A-Z0-9 .’'_-]*:[ \t]*/gm, '')
     .replace(/[ \t]+/g, ' ')
     .replace(/ *\n */g, '\n')
     .trim()
+}
+
+export function cleanEnglish(text: string): string {
+  return text.replace(/\[[^\]]*\]|\([^)]*\)|［[^］]*］|（[^）]*）|♪/g, ' ')
+    .replace(/^[ \t]*(?:-[ \t]*)?\p{Lu}[\p{Lu}\p{M}0-9 .’'_-]*[:：][ \t]*/gmu, '')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/ *\n */g, '\n')
+    .trim()
+}
+
+/** Fold Latin accents only. Kana voicing marks and Korean syllables carry meaning. */
+export function dialogueWords(text: string, elisions = false): string[] {
+  const folded = text.toLowerCase().normalize('NFC')
+    .replace(/\p{Script=Latin}+/gu, word => word.normalize('NFD').replace(/\p{M}/gu, ''))
+    .replace(/['’‘ʼ]/g, '')
+  // Speech recognition can also render l'homme as two tokens, "l homme".
+  const joined = elisions ? folded.replace(/\b([ldjtmnsc])\s+(?=[aeiouyh])/g, '$1') : folded
+  return joined.match(/[\p{L}\p{N}]+/gu) ?? []
 }
 
 /** Two cues belong together when they share at least 40% of the shorter one. */
@@ -287,12 +435,26 @@ function overlaps(a: Subtitle, b: Subtitle): boolean {
 /** 合并后开头跟着中文走，手打时间的中文看不出帧率。所以合并前先按英文定好影院速度，由 toTrack 存进影片 */
 const speeds = new WeakMap<readonly Cue[], number>()
 
-export function mergeBilingual(zh: readonly Subtitle[], en: readonly Subtitle[]): Cue[] {
-  const english = en.map(({ start, end, text }) => ({ start, end, text: cleanEnglish(text) }))
+export function mergeBilingual(zh: readonly Subtitle[], en: readonly (Subtitle & { alt?: string[] })[]): Cue[] {
+  return mergeLines(zh, en, cleanEnglish)
+}
+
+/** Several cues can share one translation. Each other hearing is given for the whole line, so it reads as a sentence. */
+function otherHearings(cues: readonly (Subtitle & { alt?: string[] })[]): { alt?: string[] } {
+  const said = cues.map(cue => cue.text).join('\n')
+  const alt = new Set(cues.flatMap((cue, i) => (cue.alt ?? []).map(text =>
+    cues.map((other, j) => i === j ? text : other.text).join('\n'))))
+  alt.delete(said)
+  return alt.size ? { alt: [...alt].slice(0, 3) } : {}
+}
+
+function mergeLines(zh: readonly Subtitle[], en: readonly (Subtitle & { alt?: string[] })[], cleanLine: (text: string) => string): Cue[] {
+  const english = en.map(({ start, end, text, alt }) => ({ start, end, text: cleanLine(text),
+    ...(alt && { alt: alt.map(cleanLine).filter(Boolean) }) }))
     .filter(({ text }) => text)
     .sort((a, b) => a.start - b.start)
   const used = new Set<Subtitle>()
-  let active: Subtitle[] = []
+  let active: typeof english = []
   let next = 0
   const cues: Cue[] = [...zh].sort((a, b) => a.start - b.start).map(own => {
     const { start, end, text } = own
@@ -301,22 +463,42 @@ export function mergeBilingual(zh: readonly Subtitle[], en: readonly Subtitle[])
     const overlapping = active.filter(cue => overlaps(own, cue))
     for (const cue of overlapping) used.add(cue)
     const cue: Cue = { start, end, zh: text }
-    if (overlapping.length) cue.en = overlapping.map(cue => cue.text).join('\n')
+    if (overlapping.length) Object.assign(cue, { en: overlapping.map(cue => cue.text).join('\n') }, otherHearings(overlapping))
     return cue
   })
   for (const cue of english) {
-    if (!used.has(cue)) cues.push({ start: cue.start, end: cue.end, en: cue.text })
+    if (!used.has(cue)) cues.push({ start: cue.start, end: cue.end, en: cue.text, ...otherHearings([cue]) })
   }
   const timed = en.length < enoughCues ? zh : en
   if (timed.length >= enoughCues) speeds.set(cues, cinemaSpeed(timed))
   return cues.sort((a, b) => a.start - b.start)
 }
 
+// Speech recognition writes MUSIC, without brackets, where nobody speaks. All-capital dialogue may really say it.
+const musicMark = /^[\s♪-]*MUSIC\b[\s♪.,:…-]*(?=$|[^\n]*\p{Ll})/u
+const shownMark = /^[\s♪[（(【]*(?:音[乐樂楽]|음악|music|música|musica|musique|musik)(?:[\]）)】♪。.，,：:…\s]+|$)/iu
+
+/** Removes those marks, and what a translation made of them. A cue holding nothing else goes. */
+export function withoutMusicMarks(cues: readonly Cue[]): Cue[] {
+  return cues.flatMap(cue => {
+    const alt = cue.alt?.map(text => text.replace(musicMark, '')).filter(Boolean)
+    const { alt: _, ...plain } = cue
+    const rest = alt?.length ? { ...plain, alt } : plain
+    const lines = cue.en?.split('\n') ?? []
+    if (!lines.some(line => musicMark.test(line))) return [rest]
+    const en = lines.map(line => line.replace(musicMark, '')).filter(Boolean).join('\n')
+    const zh = musicMark.test(lines[0]!) ? cue.zh?.replace(shownMark, '') : cue.zh
+    if (en) return [{ ...rest, en, ...(cue.zh === undefined ? {} : { zh }) }]
+    const { en: _en, ...shown } = rest
+    return zh ? [{ ...shown, zh }] : []
+  })
+}
+
 /** speed：影院里该走多快，见 cinemaSpeed。太短看不出来的没有 */
 export function toTrack(meta: Omit<Track, 'cues' | 'durationMs'> & { durationMs?: number }, cues: readonly Cue[]): Track {
   const durationMs = meta.durationMs ?? cues.reduce((end, cue) => Math.max(end, cue.end), 0)
   const speed = speeds.get(cues)
-  return { ...meta, durationMs, ...(speed ? { speed } : {}), cues: [...cues].sort((a, b) => a.start - b.start) }
+  return { ...meta, durationMs, ...(speed ? { speed } : {}), cues: withoutMusicMarks(cues).sort((a, b) => a.start - b.start) }
 }
 
 function displayWidth(char: string): number {
@@ -332,7 +514,7 @@ function displayWidth(char: string): number {
 }
 
 /** 行首不能放的：收尾标点，和离不开前一个字的虚词 */
-const NOT_FIRST = /[，。！？、；：…）」』”’》】,.!?;:)\]%]/u
+const NOT_FIRST = /[，。！？、；：…）」』”’》】,.!?;:)\]%ぁぃぅぇぉっゃゅょァィゥェォッャュョー々]/u
 const CLINGS = /[的了吗呢吧啊呀着过们地得]/u
 /** 常见的两字词，尽量不从中间断开 */
 const PAIRS = /什么|怎么|我们|你们|他们|她们|没有|知道|因为|所以|如果|但是|可以|自己|现在|这个|那个|这里|那里|时候|已经|一个|不是|就是|还是|觉得|应该|可能|需要|究竟|到底/u
@@ -344,6 +526,8 @@ function breakCost(chars: readonly string[], at: number): number {
   if (/[，。！？、；：…,.!?;:]/u.test(before) && !/[\d.,]/.test(after)) return 0
   if (before === ' ' || after === ' ') return 2
   if (/[\p{Script=Latin}\d.,'’-]/u.test(before) && /[\p{Script=Latin}\d.,'’-]/u.test(after)) return 100
+  // 韩文有空格，词中间不断
+  if (/\p{Script=Hangul}/u.test(before) && /\p{Script=Hangul}/u.test(after)) return 60
   return 4 + (CLINGS.test(after) ? 3 : 0) + (PAIRS.test(before + after) ? 3 : 0)
 }
 

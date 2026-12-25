@@ -22,7 +22,7 @@ interface RealtimeDeps extends RequestTimers {
   fetch: FetchLike
   now: () => number
   /** prompt and keywords describe the recording. They are hints, never forced into the transcript. */
-  config: { baseUrl: string; apiKey: string; model?: string; prompt?: string; keywords?: string[] }
+  config: { baseUrl: string; apiKey: string; model?: string; language?: string; prompt?: string; keywords?: string[] }
   /** Silence that ends a turn. Longer turns give the model more context and fewer misheard fragments. */
   pauseMs?: number
   openSocket: (url: string, protocols: string[]) => RealtimeSocket
@@ -242,12 +242,12 @@ export class RealtimeRecognizer implements Recognizer {
 
   private async connect(capture: Capture, signal: AbortSignal) {
     const base = this.deps.config.baseUrl.replace(/\/+$/, '').replace(/\/v1$/, '')
-    const { prompt, keywords } = this.deps.config
+    const { prompt, keywords, language = 'en' } = this.deps.config
     const session = {
       type: 'transcription',
       audio: { input: {
         format: { type: 'audio/pcm', rate: sampleRate },
-        transcription: { model: this.deps.config.model ?? 'gpt-live-transcribe', languages: ['en'], delay: 'low',
+        transcription: { model: this.deps.config.model ?? 'gpt-live-transcribe', languages: [language], delay: 'low',
           ...(prompt ? { prompt } : {}), ...(keywords?.length ? { keywords } : {}) },
         turn_detection: null,
       } },

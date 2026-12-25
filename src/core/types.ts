@@ -1,7 +1,12 @@
 /** 共享契约。src/core 内的代码不得 import 'rapp'：时钟、网络、麦克风都由调用方注入，便于在 Node 里测试。 */
 
-/** 一条字幕。时间是影片时间，单位毫秒。en 用于对时，zh 用于显示，两者至少有一个非空。 */
-export interface Cue { start: number; end: number; en?: string; zh?: string }
+import type { Lang } from './language.ts'
+
+/**
+ * 一条字幕。时间是影片时间，单位毫秒。en 是影片里说的话，用于对时；zh 用于显示。两者至少有一个非空，实际是什么语言看 Track 的 from 和 to。
+ * alt 是别的字幕版本在这一句的不同听法，只在几份说法不一、定不下来时才有，翻译时用来参考。
+ */
+export interface Cue { start: number; end: number; en?: string; zh?: string; alt?: string[] }
 
 export interface Track {
   id: string
@@ -20,10 +25,14 @@ export interface Track {
   translated?: number[]
   /** 中文是用户自己花钱译的，换字幕时不能覆盖 */
   ownZh?: true
+  /** 影片说的语言，没写是英文 */
+  from?: Lang
+  /** 字幕显示的语言，没写是简体中文 */
+  to?: Lang
 }
 
 /** res/tracks/index.json 的内容；file 是 res/ 下的相对路径 */
-export interface TrackIndex { tracks: { id: string; title: string; year?: number; durationMs: number; file: string; cues: number; hasZh: boolean; hasEn: boolean; zhMachine?: boolean }[] }
+export interface TrackIndex { tracks: { id: string; title: string; year?: number; durationMs: number; file: string; cues: number; hasZh: boolean; hasEn: boolean; zhMachine?: boolean; from?: Lang; to?: Lang }[] }
 
 /** 识别出的一段英文。at 是收到文本的单调时钟毫秒。 */
 export interface Heard {

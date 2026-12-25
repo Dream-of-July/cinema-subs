@@ -1045,3 +1045,39 @@ test('only functions a tap starts may show a toast', () => {
   }
   assert.deepEqual([...owners].sort(), ['busy', 'importFile', 'keepShift', 'translateTrack'])
 })
+
+// ---------- languages ----------
+
+test('another subtitle language is translated into a copy, the first translation stays', async () => {
+  const app = await open(film('a'))
+  assert.equal(app.phone.another.get(), false)
+  app.chooseLanguage({ to: 'ja' })
+  assert.equal(app.phone.another.get(), true)
+  assert.equal(app.phone.translateTo.get(), '翻译成日文')
+  app.update({ keys: { ...app.settings.keys, anthropic: 'fixture' } })
+  const systems: string[] = [], reply = translator()
+  G.__fetch = async (url: string, init: { body: string }) => { systems.push(JSON.parse(init.body).system); return reply(url, init) }
+  const work = app.translateTrack()
+  await pass(3000)
+  await work
+  assert.equal(app.phone.error.get(), '')
+  assert.ok(systems.length > 2 && systems.every(system => system.includes('日文')))
+  const list = app.phone.entries.get()
+  assert.deepEqual(list.map(e => e.to), [undefined, 'ja'])
+  assert.equal((await saved('a')).cues[3]!.zh, '码头上的第 3 号标记')
+  const copy = await saved(list[1]!.id)
+  assert.ok(copy.ownZh && copy.cues.every(c => c.zh && c.en && !c.zh.includes('码头')))
+  assert.equal(app.phone.another.get(), false, 'the copy is now on screen')
+})
+
+test('the recogniser listens for the language of the film, not the one chosen for the next', async () => {
+  const app = await open(film('a', { from: 'fr' }))
+  app.calibrate()
+  await pass(500)
+  assert.equal(G.__asr_options.language, 'fr-FR')
+})
+
+test('saved settings with an unknown language fall back to the usual pair', () => {
+  const { from, to } = upgrade({ from: 'xx', to: 7 } as never)
+  assert.deepEqual([from, to], ['en', 'zh-Hans'])
+})

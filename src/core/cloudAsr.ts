@@ -2,7 +2,7 @@ import { AppError, type FetchLike, type Heard } from './types.ts'
 import { CLOUD_SEGMENT_ERROR, type Recognizer, type SpeechError, type SpeechOptions, type SpeechResult, type SpeechSession } from './listenSession.ts'
 import { requestDeadline, type RequestTimers, quietAbort } from './requestDeadline.ts'
 
-interface CloudConfig { baseUrl: string; apiKey: string; model: string }
+interface CloudConfig { baseUrl: string; apiKey: string; model: string; language?: string }
 interface CloudDeps extends RequestTimers {
   startPcm: (callback: (pcm16le: Uint8Array, sampleRate: number, channels: number) => void) => Promise<() => Promise<void>>
   fetch: FetchLike
@@ -69,11 +69,11 @@ function wav(frames: Frame[]) {
   return bytes
 }
 
-function multipart(frames: Frame[], boundary: string, model: string) {
+function multipart(frames: Frame[], boundary: string, model: string, language = 'en') {
   const start = `--${boundary}\r\n`
   const encoder = new TextEncoder()
   const fields = [
-    ['model', model], ['languages[]', 'en'], ['response_format', 'json'],
+    ['model', model], ['languages[]', language], ['response_format', 'json'],
   ].map(([name, value]) => `${start}Content-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`).join('')
   const head = encoder.encode(fields + start + 'Content-Disposition: form-data; name="file"; filename="audio.wav"\r\nContent-Type: audio/wav\r\n\r\n')
   const audio = wav(frames)
@@ -318,7 +318,7 @@ export class CloudRecognizer implements Recognizer {
     const { baseUrl, apiKey, model } = this.deps.config
     const base = baseUrl.replace(/\/+$/, '').replace(/\/v1$/, '')
     const boundary = `CinemaSubs-${capture.session.sessionId}-${index}`
-    const body = multipart(frames, boundary, model)
+    const body = multipart(frames, boundary, model, this.deps.config.language)
     return requestDeadline(async signal => {
       const response = await this.deps.fetch(`${base}/v1/audio/transcriptions`, {
         method: 'POST',

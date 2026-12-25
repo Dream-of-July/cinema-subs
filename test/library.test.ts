@@ -280,3 +280,43 @@ test('the title survives a phone that replaces Chinese characters in file names'
   put('____.srt', zh)
   assert.equal((await importFromPhone())!.track.title, '导入的字幕')
 })
+
+const PLACES = ['harbour', 'lighthouse', 'market', 'chapel', 'station', 'orchard', 'bridge', 'quarry', 'library', 'meadow']
+const PEOPLE = ['captain', 'baker', 'painter', 'doctor', 'miller', 'sailor', 'teacher']
+const spoken = Array.from({ length: 210 }, (_, i) => `The ${PEOPLE[i % 7]} left number ${i} lantern beside the old ${PLACES[i % 10]} before supper`)
+/** Each listener mishears different lines. */
+const heardBy = (n: number) => spoken.map((line, i) => i % 9 === n ? line.replace('lantern', ['lantana', 'landing', 'long turn', 'linen'][n]!) : line)
+
+test('several transcripts of one film are compared, and lines only one of them misheard are put right', async () => {
+  pick(...[0, 1, 2, 3].map(n => srt(heardBy(n))))
+  const { track, note } = (await importFromPhone())!
+  assert.deepEqual(track.cues.map(cue => cue.en), spoken)
+  assert.match(note, /^比对了 4 份字幕，改正 \d+ 处$/)
+})
+
+test('a film in the language the viewer reads shows its own lines', async () => {
+  pick(srt(spoken))
+  const { track } = (await importFromPhone({ from: 'en', to: 'en' }))!
+  assert.equal(track.to, 'en')
+  assert.ok(track.cues.every(cue => cue.zh === cue.en && cue.en))
+  const entry = await saveTrack(track)
+  assert.deepEqual([entry.to, entry.hasZh, entry.hasEn], ['en', true, true])
+})
+
+test('a French file is a French film even when English was chosen', async () => {
+  const french = Array.from({ length: 60 }, (_, i) => `Je ne sais pas où est la lanterne numéro ${i}, mais elle était dans la cuisine avec les autres.`)
+  pick(srt(french))
+  const { track } = (await importFromPhone())!
+  assert.equal(track.from, 'fr')
+  assert.equal(track.cues[3]!.en, french[3])
+  pick(srt(spoken))
+  const usual = (await importFromPhone())!.track
+  assert.ok(!('from' in usual) && !('to' in usual), 'the usual pair is stored as before')
+})
+
+test('a film saved before music marks were dropped is tidied when opened, a half translated one is left alone', async () => {
+  const cues = [{ start: 0, end: 900, en: 'MUSIC.', zh: '音乐。' }, { start: 1000, end: 2000, en: 'Good night', zh: '晚安' }]
+  const track = { id: 'own1', title: 'Lamp', durationMs: 2000, cues }
+  assert.deepEqual((await loadTrack(await saveTrack(track))).cues, [cues[1]])
+  assert.deepEqual((await loadTrack(await saveTrack({ ...track, id: 'own2', translated: [0] }))).cues, cues)
+})

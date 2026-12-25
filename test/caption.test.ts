@@ -56,3 +56,15 @@ test('two short speakers share the only line when both fit', () => {
   assert.deepEqual(paginate('- 走吗？\n- 走。', 30, 2), ['- 走吗？\n- 走。'])
   assert.equal(paginate('今天晚上大家都要回到船上来\n一个也不能少', 30, 1).length, 2)
 })
+
+test('Korean breaks between words, Japanese never starts a row with a small kana', () => {
+  const korean = '오늘 밤에는 모두 배로 돌아와서 등대의 불을 함께 켜야 합니다'
+  const words = new Set(korean.split(' '))
+  for (const size of [24, 30, 44]) for (const row of paginate(korean, size, 1)) for (const word of row.split(' ')) assert.ok(words.has(word), row)
+  for (let size = 20; size <= 44; size += 2) for (const row of paginate('きょうはみんなでとうだいへいって、あかりをつけなくっちゃいけないんだってさ', size, 1)) assert.doesNotMatch(row, /^[っゃゅょ、]/)
+})
+
+test('a line in letters needs less time than the same number of Chinese characters', () => {
+  const [letters, han] = holdForReading([{ start: 0, end: 100, zh: 'abcdefghijklmnopqrst' }, { start: 20000, end: 20100, zh: '字'.repeat(20) }])
+  assert.ok(letters!.end < han!.end - 20000)
+})

@@ -50,6 +50,9 @@ export function paginate(text: string, fontSize: number, lines: number): string[
 /** 要读的字：不算空白和标点 */
 const readable = (text: string): number => text.replace(/[\s\p{P}\p{S}]/gu, '').length
 
+/** 要读多久，按相当于几个汉字算。拼音文字一个字母快得多：字幕行业常用每秒 17 个字符左右 */
+const reading = (text: string): number => readable(text) * (/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7a3\uf900-\ufaff]/.test(text) ? 1 : 0.75)
+
 /** 现在该显示第几屏、到什么时候翻页。每屏按字数分时间，另加一点换屏后找到开头的工夫 */
 export function pageAt(cue: {start: number; end: number}, pages: readonly string[], at: number): {index: number; until: number} {
   const weights = pages.map(page => readable(page) + 2), total = weights.reduce((sum, n) => sum + n, 0)
@@ -70,7 +73,7 @@ export function holdForReading(cues: readonly Cue[]): Cue[] {
   const starts = cues.filter(cue => cue.zh?.trim()).map(cue => cue.start).sort((a, b) => a - b)
   return cues.map(cue => {
     if (!cue.zh?.trim()) return cue
-    const need = Math.min(READ.most, Math.max(READ.least, Math.round(readable(cue.zh) / READ.perSecond * 1000)))
+    const need = Math.min(READ.most, Math.max(READ.least, Math.round(reading(cue.zh) / READ.perSecond * 1000)))
     const next = starts.find(start => start > cue.start) ?? Infinity
     const end = Math.min(cue.start + need, cue.end + READ.extend, next - READ.gap)
     return end > cue.end ? {...cue, end} : cue

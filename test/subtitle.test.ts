@@ -1,8 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  balanceLines, cinemaSpeed, cleanEnglish, decodeSubtitleBytes, estimateShift, isChinese, mergeBilingual, parseSubtitles, shiftCues, splitLanguages, toTrack,
-} from '../src/core/subtitle.ts'
+  balanceLines, cinemaSpeed, cleanEnglish, decodeSubtitleBytes, estimateShift, isChinese, mergeBilingual, parseSubtitles, shiftCues, splitLanguages, toTrack, withoutMusicMarks } from '../src/core/subtitle.ts'
 import { AppError } from '../src/core/types.ts'
 
 test('parses SRT without requiring sequence numbers, drops invalid cues and sorts', () => {
@@ -267,4 +266,29 @@ test('an untranslated two-line sentence in a bilingual file stays English', () =
   assert.ok(!zh.some(cue => /go|harbour/.test(cue.text)), JSON.stringify(zh))
   assert.ok(en.some(cue => /harbour/.test(cue.text)))
   assert.ok(zh.some(cue => cue.text === '42'))
+})
+
+test('doubtful hearings survive pairing with the translation', () => {
+  const zh = [{ start: 0, end: 4000, text: '他把灯放在桥边，然后走了' }]
+  const en = [{ start: 0, end: 1900, text: 'He left the lamp by the bridge', alt: ['TOM: He left the lamb by the bridge'] },
+    { start: 2000, end: 4000, text: 'and walked away' }, { start: 9000, end: 9900, text: 'Good night', alt: ['Good light'] }]
+  assert.deepEqual(mergeBilingual(zh, en).map(cue => cue.alt), [['He left the lamb by the bridge\nand walked away'], ['Good light']])
+  assert.ok(!('alt' in mergeBilingual(zh, [en[1]!])[0]!))
+})
+
+test('bare music marks left by speech recognition leave the line, spoken words stay', () => {
+  const cue = (en: string, zh: string, alt?: string[]) => ({ start: 0, end: 1000, en, zh, ...(alt && { alt }) })
+  const text = (cues: { en?: string; zh?: string }[]) => cues.map(({ en, zh }) => [en, zh])
+  assert.deepEqual(text(withoutMusicMarks([
+    cue('MUSIC I left the lamp on.', '音乐 我把灯开着。'), cue('MUSIC.', '音乐。'), cue('♪ MUSIC ♪', '（音乐）'), cue('MUSIC', ''),
+    cue('MUSIC We should go', '我们该走了'), cue('MUSIC.', '灯还亮着'),
+  ])), [['I left the lamp on.', '我把灯开着。'], ['We should go', '我们该走了'], [undefined, '灯还亮着']])
+  const spoken = [cue('Music is all I have', '音乐是我的全部'), cue('MUSIC IS ALL I HAVE', '音乐是我的全部'), cue('Turn the music down', '音乐小点声'),
+    cue('MUSIC Hall is closed', '音乐厅关门了'), cue('Music.', '音乐。')]
+  assert.deepEqual(text(withoutMusicMarks(spoken)).filter((_, i) => i !== 3), text(spoken).filter((_, i) => i !== 3))
+  assert.equal(withoutMusicMarks(spoken)[3].zh, '音乐厅关门了')
+  assert.deepEqual(withoutMusicMarks([cue('We go', '走', ['MUSIC We go now', 'MUSIC.'])])[0].alt, ['We go now'])
+  assert.deepEqual(text(withoutMusicMarks([cue('Wait here.\nMUSIC.', '在这等着。')])), [['Wait here.', '在这等着。']])
+  const track = toTrack({ id: 'a', title: 'a' }, [cue('MUSIC.', '音乐'), cue('Good night', '晚安')])
+  assert.equal(track.cues.length, 1)
 })

@@ -35,6 +35,8 @@ const ICONS = {
   type: ['M2.5 18L6 9L9.5 18', 'M3.7 15H8.3', 'M11 18L16.2 5L21.4 18', 'M12.7 14H19.7'],
   small: ['M7 18L12 6.5L17 18', 'M8.8 14.2H15.2'],
   film: [round(3, 5, 18, 14, 2), 'M8 5V19', 'M16 5V19', 'M3 9.7H8', 'M3 14.3H8', 'M16 9.7H21', 'M16 14.3H21'],
+  // 语言
+  globe: [circle(12, 12, 9), 'M3 12H21', 'M12 3C8 7.5 8 16.5 12 21', 'M12 3C16 7.5 16 16.5 12 21'],
   house: ['M3.5 11.5L12 4L20.5 11.5', 'M6 9.7V20H18V9.7', 'M10 20V14.5H14V20'],
   clock: [circle(12, 12, 9), 'M12 7V12L15.5 14'],
   // 「文」和 A
@@ -58,7 +60,7 @@ const ICONS = {
 }
 /** 哪些图标要哪几种颜色、多大（点） */
 const USE = {
-  w: 'plus more play restart pause moon line trash tune type translate key swap clock lock up down back10 ahead10',
+  w: 'plus more play restart pause moon line trash tune type translate key swap clock lock up down back10 ahead10 globe',
   k: 'play moon translate',
   s: 'search forward clock small type low high glasses noglasses key close line translate wave',
   g: 'wave check tick', o: 'warn translate nowave', r: 'trash',

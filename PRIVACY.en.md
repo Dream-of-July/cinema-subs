@@ -1,6 +1,6 @@
 **Cinema Subs Privacy Notice**
 
-Last Updated: 12/24/2026
+Last Updated: 12/25/2026
 
 This Privacy Notice explains how Dream-of-July ("we", "us" or "our") collects, uses, shares and protects personal data when you use Cinema Subs (the "Service"), and how you can exercise your privacy rights.
 
@@ -52,7 +52,7 @@ We may share personal data with third parties, including service providers, SDK 
 
 - Recipient: OpenAI (only if you choose OpenAI for recognition or translation and enter your own key)
 
-- Personal Data Shared: ambient sound during calibration; the film title; names that appear in the subtitles; the English subtitles when translating
+- Personal Data Shared: ambient sound during calibration; the film title; names that appear in the subtitles; the original subtitles when translating
 
 - Purpose: recognising dialogue and translating subtitles
 
@@ -62,7 +62,7 @@ We may share personal data with third parties, including service providers, SDK 
 
 - Recipient: Anthropic (only if you choose Claude for translation and enter your own key)
 
-- Personal Data Shared: the film title and the English subtitles
+- Personal Data Shared: the film title and the original subtitles
 
 - Purpose: translating subtitles
 
@@ -72,7 +72,7 @@ We may share personal data with third parties, including service providers, SDK 
 
 - Recipient: DeepSeek (only if you choose DeepSeek for translation and enter your own key)
 
-- Personal Data Shared: the film title and the English subtitles
+- Personal Data Shared: the film title and the original subtitles
 
 - Purpose: translating subtitles
 

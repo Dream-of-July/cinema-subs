@@ -1,4 +1,5 @@
 import {storage} from 'rapp'
+import {isLang, SHOWN, SPOKEN, type Lang} from '../core/language.ts'
 
 export type Provider = 'anthropic' | 'openai' | 'deepseek'
 export interface Settings {
@@ -20,6 +21,9 @@ export interface Settings {
   trimMs: number
   /** 在电脑或电视上看，不是电影院：画面按字幕原来的速度放 */
   atHome: boolean
+  /** 影片说的语言和字幕显示的语言。找字幕、导入时用，存进每部影片里 */
+  from: Lang
+  to: Lang
   /** 看过影院模式的说明了 */
   darkTold: boolean
 }
@@ -35,7 +39,7 @@ const MODELS = {anthropic: PROVIDERS.anthropic.model, openai: PROVIDERS.openai.m
 
 export const DEFAULTS: Settings = {
   fontSize: 28, height: 15, lines: 2, showEnglish: false, mic: 'glasses', version: 4, engine: 'host',
-  provider: 'anthropic', keys: NO_KEYS, models: MODELS, speechKey: '', trimMs: 0, atHome: false, darkTold: false,
+  provider: 'anthropic', keys: NO_KEYS, models: MODELS, speechKey: '', trimMs: 0, atHome: false, darkTold: false, from: SPOKEN, to: SHOWN,
 }
 
 /** 旧版只存一份密钥和模型名，挂到当时选的那家名下 */
@@ -48,6 +52,7 @@ export function upgrade(saved: Partial<Settings> & {apiKey?: string; model?: str
     models: {...MODELS, ...(model ? {[provider]: model} : {}), ...rest.models},
     // 第一版默认手机麦克风，而 iPhone 上宿主不提供它
     mic: (rest.version ?? 1) < 2 ? DEFAULTS.mic : rest.mic ?? DEFAULTS.mic, version: DEFAULTS.version,
+    from: isLang(rest.from) ? rest.from : DEFAULTS.from, to: isLang(rest.to) ? rest.to : DEFAULTS.to,
     // 第四版以前，每次微调都会记成固定延迟，误碰或追着跑偏调的都混在里面
     trimMs: (rest.version ?? 1) < 4 ? 0 : rest.trimMs ?? 0,
   }

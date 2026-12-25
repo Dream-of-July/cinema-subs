@@ -547,3 +547,51 @@ test('ellipses that only join a split sentence are dropped, real ones stay', asy
     ? completion(ids.map(id => `${id}|${said[id - 1][1]}`).join('\n')) : completion(JSON.stringify(plan))) })
   assert.deepEqual(result.map(cue => cue.zh), said.map(line => line[2]))
 })
+
+test('other languages get their own forms of address, and nothing about Chinese', async () => {
+  const systems: string[] = []
+  const cues = [{ start: 0, end: 900, en: 'On ferme le port ce soir.' }, { start: 1000, end: 1900, en: 'Non.' }]
+  const result = await translateCues(cues, ctx, cfg, { fetch: scripted((system, _prompt, ids) => {
+    systems.push(system)
+    return ids.length ? completion('1|今夜は港を閉める。\n2|だめだ') : completion(JSON.stringify(plan))
+  }) }, { from: 'fr', to: 'ja' })
+  assert.deepEqual(result.map(cue => cue.zh), ['今夜は港を閉める', 'だめだ'])
+  assert.equal(systems.length, 2)
+  for (const system of systems) {
+    assert.match(system, /法文字幕/)
+    assert.match(system, /日文/)
+    assert.match(system, /敬体/)
+    // 片情摘要是写给提示词看的，一直用中文
+    assert.doesNotMatch(system.replace('的中文摘要', ''), /中文|汉字|英文|「您」/)
+  }
+})
+
+test('doubtful lines carry the other hearings, only where they are being translated', async () => {
+  const cues: Cue[] = makeCues(31)
+  cues[29] = { ...cues[29], alt: ['This is radio  check thirsty'] }
+  const prompts: string[] = []
+  await translateCues(cues, ctx, cfg, { fetch: scripted((system, prompt, ids) => {
+    if (!ids.length) { assert.doesNotMatch(prompt, /另一版/); return completion(JSON.stringify(plan)) }
+    assert.match(system, /选最说得通的那种/)
+    prompts.push(prompt)
+    return translatedRows(ids)
+  }) })
+  assert.match(prompts[0], /^30\|This is radio check 30〔另一版：This is radio check thirsty〕$/m)
+  assert.match(prompts[1], /^30\|This is radio check 30$/m)
+  await translateCues(makeCues(1), ctx, cfg, { fetch: scripted((system, _prompt, ids) => {
+    assert.doesNotMatch(system, /另一版/)
+    return ids.length ? translatedRows(ids) : completion(JSON.stringify(plan))
+  }) })
+})
+
+test('between two Latin alphabets a name that stays the same is not translated twice', async () => {
+  const cues = ['Michael!', 'Leave the lights on tonight'].map((en, i) => ({ start: i * 3000, end: i * 3000 + 900, en }))
+  const asked: number[][] = []
+  const result = await translateCues(cues, ctx, cfg, { fetch: scripted((_system, _prompt, ids) => {
+    if (!ids.length) return completion(JSON.stringify(plan))
+    asked.push(ids)
+    return completion(ids.length === 2 ? '1|Michael!\n2|Leave the lights on tonight' : '2|Deja las luces encendidas esta noche')
+  }) }, { to: 'es' })
+  assert.deepEqual(asked, [[1, 2], [2]])
+  assert.deepEqual(result.map(cue => cue.zh), ['Michael!', 'Deja las luces encendidas esta noche'])
+})

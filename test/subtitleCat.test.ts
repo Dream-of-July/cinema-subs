@@ -385,7 +385,7 @@ test('samples at most eight distinct English files and yields between timing com
   let lastYield = performance.now()
   let longest = 0
   const picked = await autoPick(title, stub.fetch, progress => {
-    if (progress === '正在比对英文字幕') lastYield = performance.now()
+    if (progress === '正在比对字幕') lastYield = performance.now()
   }, { year, pause: async () => {
     const now = performance.now()
     longest = Math.max(longest, now - lastYield)
@@ -400,5 +400,178 @@ test('samples at most eight distinct English files and yields between timing com
   if (process.execArgv.includes('--jitless')) {
     t.diagnostic(`Longest block: ${longest.toFixed(2)} ms`)
     assert.ok(longest < 30)
+  }
+})
+
+function withSources(fixtures: (Fixture & { source?: string })[]) {
+  const stub = mockLibrary(fixtures)
+  const fetch: FetchLike = async (url, init) => new URL(url).pathname === '/index.php'
+    ? response('<table>' + fixtures.map(f => row(f.id).replace('from English', 'from ' + (f.source ?? 'English'))).join('') + '</table>')
+    : stub.fetch(url, init)
+  return { ...stub, fetch }
+}
+
+test('prefers an aligned Chinese original and never votes with translated English', async () => {
+  const en = dialogue()
+  const zh = translated(en)
+  const original = zh.map(c => ({ ...c, text: '手写' + c.text }))
+  const back = dialogue(125)
+  back[10].text = back[10].text.replace('parcel', 'bundle')
+  const stub = withSources([
+    { id: 1, en, zh }, { id: 2, source: 'Chinese (Simplified)', en: retime(back, ms => ms + 1800), zh: retime(original, ms => ms + 1800) },
+    { id: 3, source: 'Italian', en: retime(back, ms => ms + 2300) },
+  ])
+  const picked = await autoPick(title, stub.fetch, undefined, options)
+  assert.equal(picked.human, true)
+  assert.equal(picked.match.page, site + detail(1))
+  assert.deepEqual(picked.zh, original)
+  assert.deepEqual(picked.en, en)
+  assert.equal(picked.independent, 1)
+  assert.equal(picked.fixed, 0)
+  assert.ok(!stub.requests.includes(chinese(1)))
+})
+
+test('machine fallback rejects ambiguous timing, cuts, short and degraded original translations', async () => {
+  const en = dialogue(180)
+  const zh = translated(en)
+  const human = zh.map(c => ({ ...c, text: '手写' + c.text }))
+  for (const other of [human, retime(human, (ms, i) => ms + (i < 100 ? 0 : 54000)), human.slice(0, 60),
+    human.map(c => ({ ...c, text: '水车在转动' }))]) {
+    const stub = withSources([{ id: 1, en, zh }, { id: 2, source: 'Chinese', en: dialogue(180, 'back'), zh: other }])
+    const picked = await autoPick(title, stub.fetch, undefined, options)
+    assert.equal(picked.human, false)
+    assert.deepEqual(picked.zh, zh)
+  }
+})
+
+test('timing alone needs a clear peak in all thirds, including after frame-rate correction', async () => {
+  let seed = 890
+  const jitter = Array.from({ length: 360 }, () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) % 14000)
+  const en = retime(dialogue(360, 'lantern', 20000), (ms, i) => ms + jitter[i])
+  const human = translated(en)
+  for (const rate of [24 / 23.976, 23.976 / 24]) {
+    const zh = retime(human, ms => Math.round(ms * rate + 7300))
+    const stub = withSources([{ id: 1, en }, { id: 2, source: 'Chinese', en: 'unavailable', zh }])
+    const picked = await autoPick(title, stub.fetch, undefined, options)
+    assert.equal(picked.human, true)
+    assert.equal(picked.zh.length, en.length)
+    assert.ok(picked.zh.every((c, i) => Math.abs(c.start - en[i].start) < 3))
+    const cut = withSources([{ id: 1, en }, { id: 2, source: 'Chinese', en: 'unavailable',
+      zh: retime(zh, (ms, i) => ms + (i >= 240 ? 9000 : 0)) }])
+    assert.equal((await autoPick(title, cut.fetch, undefined, options)).human, false)
+  }
+})
+
+test('French to Japanese honors site priorities, case and source ranking', async () => {
+  const en = dialogue(55, 'port')
+  const zh = en.map((c, i) => ({ ...c, text: `港に届いた青い封筒${i}` }))
+  const languages = { from: 'fr', to: 'ja' } as const
+  const fr = { ...match(2), sourceLanguage: 'French' }
+  assert.equal(rankMatches(title, [match(), fr], year, 'fr')[0].page, fr.page)
+  const fetch: FetchLike = async raw => {
+    const path = new URL(raw).pathname
+    if (path === '/index.php') return response(row(2).replace('from English', 'from French'))
+    if (path === detail(2)) return response(link('fr-ca', english(3)) + link('JA', chinese(2)) + link('Fr', english(2)))
+    if (path === english(2)) return response(srt(en))
+    if (path === chinese(2)) return response(srt(zh))
+    return response('', 404)
+  }
+  assert.deepEqual(await fetchPair(fr, fetch, languages), { en, zh, zhIsTraditional: false })
+  const picked = await autoPick(title, fetch, undefined, { ...options, ...languages })
+  assert.deepEqual(picked.en, en)
+  assert.deepEqual(picked.zh, zh)
+})
+
+test('same speech copies the merged track without a translation request', async () => {
+  const en = dialogue()
+  const first = structuredClone(en)
+  first[17].text = first[17].text.replace('beside', 'inside')
+  const third = structuredClone(en)
+  third[21].text = third[21].text.replace('beside', 'around')
+  const stub = mockLibrary([{ id: 1, en: first, zh: translated(en) }, { id: 2, en }, { id: 3, en: third }])
+  const picked = await autoPick(title, stub.fetch, undefined, { ...options, to: 'en' })
+  assert.equal(picked.human, true)
+  assert.equal(picked.fixed, 1)
+  assert.equal(picked.independent, 3)
+  assert.deepEqual(picked.zh, picked.en)
+  assert.notEqual(picked.zh[0], picked.en[0])
+  assert.equal(picked.en[17].text, en[17].text)
+  assert.ok(!stub.requests.includes(chinese(1)))
+})
+
+test('keeps a verified translation even if a later target page would time out', async () => {
+  const clock = timers()
+  const en = dialogue()
+  const zh = translated(en)
+  const stub = withSources([{ id: 1, en }, { id: 2, en, zh, source: 'Chinese' }, { id: 3, en, source: 'Chinese' }])
+  const fetch: FetchLike = async (url, init) => {
+    if (new URL(url).pathname === detail(3)) {
+      clock.fire(40_000)
+      return new Promise(() => {})
+    }
+    return stub.fetch(url, init)
+  }
+  const picked = await autoPick(title, fetch, undefined, { ...options, setTimer: clock.setTimer })
+  assert.equal(picked.human, true)
+  assert.deepEqual(picked.zh, zh)
+  assert.equal(clock.remaining(), 0)
+})
+
+test('three translation attempts leave eight spoken slots and back-translations cannot end sampling', async () => {
+  const en = dialogue()
+  const spoken = Array.from({ length: 10 }, (_, i) => ({
+    id: i + 1, en: retime(en, ms => ms + i * 2000), source: i < 3 ? 'English' : 'French',
+    ...(i === 0 ? { zh: translated(en) } : {}),
+  }))
+  const targets = Array.from({ length: 4 }, (_, i) => ({
+    id: 50 + i, source: 'Chinese', en: dialogue(100, 'back'), zh: translated(en).slice(0, 18),
+  }))
+  const stub = withSources([...spoken, ...targets])
+  const picked = await autoPick(title, stub.fetch, undefined, options)
+  assert.equal(picked.agreeing, 8)
+  assert.equal(picked.human, false)
+  assert.equal(picked.independent, 1)
+  assert.equal(stub.requests.filter(path => path.endsWith('-en.srt')).length, 11)
+  assert.ok(!stub.requests.includes(detail(53)))
+  assert.ok(stub.peak() <= 2)
+})
+
+test('only back-translations can provide a fallback base, never additional text votes', async () => {
+  const en = dialogue()
+  const stub = withSources([{ id: 1, source: 'Chinese', en, zh: translated(en) },
+    { id: 2, source: 'German', en: retime(en, ms => ms + 4000) }])
+  const picked = await autoPick(title, stub.fetch, undefined, options)
+  assert.equal(picked.independent, 1)
+  assert.equal(picked.human, true)
+  assert.equal(picked.zh.length, en.length)
+})
+
+test('Japanese dialogue supplies anchors even when consecutive cues are far apart', () => {
+  const ja = dialogue(90, 'harbor', 15000).map((cue, i) => ({ ...cue, text: `倉庫の第${i}番の青い小箱を運ぼう。` }))
+  const shifted = retime(ja, ms => ms + 6500)
+  assert.equal(compareTimelines(ja, shifted).offsetMs, 6500)
+})
+
+test('a ready-made translation may be timed to any version of the chosen timeline', async () => {
+  let seed = 41
+  const jitter = Array.from({ length: 300 }, () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) % 9000)
+  const en = retime(dialogue(300, 'lantern', 12000), (ms, i) => ms + jitter[i])
+  // the version with the most lines was cut up at odd moments, so starts alone say nothing about it
+  const chopped = en.flatMap((cue, i) => [0, 1, 2, 3, 4, 5].map(k => ({ start: cue.start + 97 * (i % 9) + k * 190, end: cue.start + 97 * (i % 9) + k * 190 + 180, text: cue.text.split(' ').slice(k, k === 5 ? 7 : k + 1).join(' ') })))
+  const human = translated(en).map(cue => ({ ...cue, text: '手写' + cue.text }))
+  const stub = withSources([{ id: 1, en: chopped }, { id: 2, en }, { id: 3, source: 'Chinese', en: 'unavailable', zh: human }])
+  const picked = await autoPick(title, stub.fetch, undefined, options)
+  assert.equal(picked.human, true)
+  assert.equal(picked.match.page, site + detail(2))
+  assert.deepEqual(picked.zh, human)
+})
+
+test('one short word shouted several times is dialogue, a long sentence stuck on repeat is not', async () => {
+  const en = dialogue()
+  const human = translated(en).map(cue => ({ ...cue, text: '手写' + cue.text }))
+  for (const [text, times, ready] of [['快跑', 7, true], ['快跑', 14, false], ['请不吝点赞订阅转发支持这个栏目谢谢大家观看', 7, false]] as const) {
+    const zh = human.map((cue, i) => i >= 40 && i < 40 + times ? { ...cue, text } : cue)
+    const stub = withSources([{ id: 1, en }, { id: 2, source: 'Chinese', en, zh }])
+    assert.equal((await autoPick(title, stub.fetch, undefined, options)).human, ready, `${text} x${times}`)
   }
 })
